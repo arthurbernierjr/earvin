@@ -1,10 +1,10 @@
-# Build the private handbook under artifacts/handbook from the root README
+# Build the handbook under artifacts/handbook from the root README
 # and selected files in seven source directories. Marked accepts authored
 # HTML, so use a trusted checkout. Escape source listings before embedding.
 # Mirror the directory tree and preserve source extensions in page names
 # so chapter links, folder indexes and the stylesheet work from disk.
-# Visual step placements and rendered media are kept in handbook/.
-grab {decorate,plate} from './visuals.mamba'
+# Visual step placements, terminal captures and drawing code live in handbook/.
+grab {decorate,plate,diagrams} from './visuals.mamba'
 grab fs from 'node:fs'
 grab {join,dirname,relative,extname} from 'node:path'
 grab {marked} from 'marked'
@@ -83,7 +83,15 @@ render = (file) ->
     body = '<h1>' + escape(file.split('/').at(-1)) + '</h1><pre>' + escape(source) + '</pre>'
   write html(file),frame(file,title,body,toc.join(''))
 
-fs.cpSync 'handbook/media',join(out,'media'),recursive:yes
+# Ship only the terminal captures and zoomable vectors. A local Remotion
+# export in handbook/media/plates never belongs in the site build.
+fs.cpSync 'handbook/media/shots',join(out,'media/shots'),recursive:yes
+forEvery name in Object.keys(diagrams)
+  write 'media/plates/' + name + '.svg',diagrams[name]
+  # An in-place rebuild may still contain the previous player assets.
+  # Retire only those generated copies whose scene now has a vector.
+  forEvery ext in ['.mp4','.png']
+    fs.rmSync join(out,'media/plates',name + ext),{force:yes}
 write 'playback.js',require('mambascript').cs2js(fs.readFileSync('tools/playback.mamba','utf8'))
 render file forEvery file in pages
 write 'manual.css',fs.readFileSync('tools/manual.css')

@@ -1,24 +1,25 @@
-# The complete poster stays still until a reader opts in. Keep the native
-# player available when scripting is disabled or playback fails. site.mamba
-# compiles this file for the offline handbook. Each figure owns its button,
-# with labels driven by actual video events so a failed play stays usable.
-prepare = (figure) ->
-  clip = figure.querySelector 'video'
+# CSS animates the connectors. This small enhancement only manages the
+# reader's choice and visibility. A page without scripting is a still SVG
+# with the same full-size link, labels and transcript.
+motion = window.matchMedia '(prefers-reduced-motion: reduce)'
+visibility = (changes) ->
+  forEvery change in changes
+    change.target.classList.toggle 'visible',change.isIntersecting
+
+# Scrolling away freezes the animation clock without changing the button.
+# A change to the OS preference resets each diagram to the new default.
+prepare = (figure,observer) ->
   button = figure.querySelector 'button'
-  fallback = ->
-    clip.controls = yes
-    button.hidden = yes
-  clip.addEventListener 'error',fallback
-  clip.addEventListener 'play', ->
-    button.textContent = 'Ⅱ Pause'
-  clip.addEventListener 'pause', ->
-    button.textContent = if clip.ended then '↻ Replay' otherwise '▶ Resume'
-  button.addEventListener 'click', ->
-    if clip.paused
-      clip.play().catch fallback
-    otherwise
-      clip.pause()
-  unless clip.error
-    clip.controls = no
-    button.hidden = no
-prepare figure forEvery figure in document.querySelectorAll('.plate')
+  playing = (enabled) ->
+    figure.classList.toggle 'playing',enabled
+    button.textContent = if enabled then 'Ⅱ Pause diagram' otherwise '▶ Play diagram'
+  reset = -> playing not motion.matches
+  reset()
+  motion.addEventListener 'change',reset
+  button.addEventListener 'click', -> playing not figure.classList.contains('playing')
+  button.hidden = no
+  observer.observe figure
+
+if window.IntersectionObserver and motion.addEventListener
+  observer = make IntersectionObserver visibility
+  prepare figure,observer forEvery figure in document.querySelectorAll('.plate')

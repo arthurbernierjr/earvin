@@ -1,26 +1,35 @@
-# Pair each authored step with its terminal capture or Remotion scene.
+# Pair each authored step with its terminal capture or SVG scene.
 # Match stable heading IDs and code blocks before inserting any markup.
 # A stale placement should fail the build rather than silently illustrating
 # a different chapter after the Markdown changes.
 grab fs from 'node:fs'
+grab {drawDiagram} from '../handbook/diagram.mamba'
 scenes = JSON.parse fs.readFileSync('handbook/scenes.json','utf8')
 guides = JSON.parse fs.readFileSync('handbook/placements.json','utf8')
 terminals = JSON.parse fs.readFileSync('handbook/terminals.json','utf8')
 escape = (s) -> s.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;')
 
-# The poster is a complete diagram, even with playback disabled. Include
-# the labels in reading order for phones, screen readers and printing.
+# Generate the complete picture once per scene. Full size opens the same
+# drawing without page styles, so zooming never requires a video decoder.
+diagrams = {}
+forEvery name,i in Object.keys(scenes)
+  diagrams[name] = drawDiagram scenes[name],i
+
+# Paint servers and arrowheads resolve by ID across the whole document.
+# Give each placement its own IDs, including repeat visits to a scene.
+serial = 0
 plate = (name,base) ->
   [tag,title,lesson,layout,items] = scenes[name]
-  src = base + 'media/plates/' + name
-  forEvery ext in ['.mp4','.png']
-    fs.accessSync 'handbook/media/plates/' + name + ext
+  src = base + 'media/plates/' + name + '.svg'
+  serial += 1
+  prefix = 'earvin-figure-' + serial + '-'
+  svg = diagrams[name].replaceAll('id="','id="' + prefix).replaceAll('url(#','url(#' + prefix)
   lines = items.map ([icon,label,detail]) -> '<li><strong>' + escape(label) + '</strong> · ' + escape(detail) + '</li>'
   """
   <figure class="plate">
-    <video controls muted playsinline preload="none" width="1440" height="720" aria-label="#{escape title}" poster="#{src}.png" src="#{src}.mp4"></video>
+    #{svg}
     <figcaption>
-      <div class="bar"><button type="button" hidden>▶ Play diagram</button><a href="#{src}.png" target="_blank" rel="noopener">Full size ↗</a></div>
+      <div class="bar"><button type="button" hidden>▶ Play diagram</button><a href="#{src}" target="_blank" rel="noopener">Full size ↗</a></div>
       <details><summary>Read the diagram</summary><strong>#{escape title}</strong><ol>#{lines.join('')}</ol>#{escape lesson}</details>
     </figcaption>
   </figure>
@@ -86,4 +95,4 @@ decorate = (file,body) ->
   panic make Error('Missing section in ' + file + ' ' + Array.from(pending).join(', ')) if pending.size or drawings.length
   output
 
-share {decorate,plate}
+share {decorate,plate,diagrams}

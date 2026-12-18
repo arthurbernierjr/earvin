@@ -1,8 +1,6 @@
-# Exercise the local reading copy in Chromium. Check the intrinsic image
-# dimensions, navigation width and playback controls with no HTTP server.
-# The media set must account for every saved capture, poster and movie.
-# Measure authored labels against the space scene.mamba reserves for them
-# so a copy edit cannot quietly push text past a card edge.
+# Open the built handbook from disk and verify every terminal capture,
+# inline graphic and zoom link. Exercise the CSS clock with the page in
+# view, paused, scrolled away, and with reduced motion or scripts off.
 grab {chromium} from 'playwright'
 grab fs from 'node:fs'
 grab {resolve,join} from 'node:path'
@@ -12,7 +10,17 @@ root = resolve 'artifacts/handbook'
 browser = waitForIt chromium.launch()
 attempt
   page = waitForIt browser.newPage()
-  page.on 'pageerror',(err) -> present err.message
+  errors = []
+  page.on 'pageerror',(err) -> errors.push err.message
+  page.on 'request',(req) ->
+    errors.push req.url() if /[.]mp4$|\/plates\/.*[.]png$/.test req.url()
+  # Check the running animation itself, since a working button can mask a
+  # missing stylesheet or a keyframe that no longer targets the right path.
+  expectMotion = (state) ->
+    waitForIt page.waitForFunction ((expected) ->
+      path = document.querySelector '.flow'
+      path.getAnimations()[0]?.playState is expected
+    ),state,{timeout:3000}
   names = ['index.html','README.html'].concat(fs.readdirSync(join(root,'docs')).map((n) -> 'docs/' + n))
   seen = make Set()
   forEvery width in [1280,390]
@@ -24,6 +32,13 @@ attempt
         waitForIt page.evaluate -> document.getElementById('deploy-a-node-http-service').scrollIntoView()
       if name isnt 'index.html'
         assert.ok (waitForIt page.locator('.terminal').count()) > 0
+      # Check every placement at both widths. A failed selector must not
+      # turn an animated drawing into an invisible or inert picture.
+      waitForIt page.evaluate ->
+        forEvery svg in document.querySelectorAll('.plate svg')
+          pulse = svg.querySelector '.flow'
+          panic make Error 'Missing connector motion' unless getComputedStyle(pulse).animationName is 'earvin-flow'
+          panic make Error 'Empty diagram' unless svg.getBoundingClientRect().width > 0
       if width is 1280
         media = waitForIt page.evaluate ->
           paths = []
@@ -31,17 +46,23 @@ attempt
             img.loading = 'eager'
             waitForIt img.decode()
             paths.push img.src
-          forEvery v in document.querySelectorAll('video')
+          panic make Error 'Unexpected video' if document.querySelector 'video'
+          ids = Array.from(document.querySelectorAll('[id]')).map (el) -> el.id
+          unique = make Set ids
+          panic make Error 'Duplicate drawing IDs' unless unique.size is ids.length
+          forEvery figure in document.querySelectorAll('.plate')
+            svg = figure.querySelector 'svg[role=img]'
+            title = svg.querySelector('title').textContent
+            panic make Error title unless title and title is figure.querySelector('details strong').textContent
+            panic make Error title unless svg.querySelector('.flow') and figure.querySelector('ol li')
+            forEvery node in svg.querySelectorAll('[marker-end],[fill^="url("]')
+              ref = node.getAttribute('marker-end') or node.getAttribute('fill')
+              panic make Error ref unless svg.contains document.getElementById(ref.slice(5,-1))
             pic = make Image()
-            pic.src = v.poster
+            pic.src = figure.querySelector('a').href
             waitForIt pic.decode()
-            v.preload = 'metadata'
-            waitForIt make Promise (done,fail) ->
-              v.onloadedmetadata = -> done yes
-              v.onerror = -> fail make Error v.src
-              v.load()
-            panic make Error v.src unless v.duration is 6 and v.videoWidth is 1440 and v.videoHeight is 720
-            paths.push v.poster,v.src
+            panic make Error pic.src unless pic.src.endsWith('.svg') and pic.naturalWidth is 1440 and pic.naturalHeight is 720
+            paths.push pic.src
           paths
         seen.add path forEvery path in media
       if name is 'README.html'
@@ -49,15 +70,44 @@ attempt
         assert.ok waitForIt page.locator('.terminal details pre').first().isVisible()
       if name is 'index.html'
         assert.equal (waitForIt page.locator('.plate').count()),1
-        button = page.locator('figure button')
-        waitForIt button.click {timeout:2000}
-        waitForIt page.waitForFunction (-> document.querySelector('video').currentTime > 0.05),null,{timeout:3000}
+        button = page.locator('.plate button')
+        waitForIt button.scrollIntoViewIfNeeded()
+        waitForIt expectMotion 'running'
+        offset = waitForIt page.evaluate -> getComputedStyle(document.querySelector('.flow')).strokeDashoffset
+        waitForIt page.waitForFunction ((start) -> getComputedStyle(document.querySelector('.flow')).strokeDashoffset isnt start),offset,{timeout:3000}
         waitForIt button.click()
-        assert.ok waitForIt page.evaluate -> document.querySelector('video').paused
+        waitForIt expectMotion 'paused'
+        waitForIt button.click()
+        waitForIt expectMotion 'running'
+        waitForIt page.evaluate -> window.scrollTo 0,document.body.scrollHeight
+        waitForIt expectMotion 'paused'
+        waitForIt button.scrollIntoViewIfNeeded()
+        waitForIt expectMotion 'running'
+        waitForIt page.emulateMedia {reducedMotion:'reduce'}
+        waitForIt expectMotion 'paused'
+        waitForIt page.reload()
+        waitForIt button.scrollIntoViewIfNeeded()
+        waitForIt expectMotion 'paused'
+        waitForIt button.click()
+        waitForIt expectMotion 'running'
+        waitForIt page.emulateMedia {reducedMotion:'no-preference'}
+        waitForIt page.locator('.plate summary').click()
+        assert.ok waitForIt page.locator('.plate ol').isVisible()
     present width,names.length,'pages passed'
   present seen.size,'unique assets'
-  assert.equal seen.size,fs.readdirSync(join(root,'media'),{recursive:yes}).filter((p) -> /[.](png|mp4)$/.test(p)).length
+  assert.deepEqual errors,[]
+  staticPage = waitForIt browser.newPage {javaScriptEnabled:no}
+  waitForIt staticPage.goto pathToFileURL(join(root,'index.html')).href
+  assert.ok waitForIt staticPage.locator('.plate svg').isVisible()
+  assert.ok waitForIt staticPage.locator('.plate button').isHidden()
+  assert.ok waitForIt staticPage.locator('.plate a').isVisible()
+  waitForIt staticPage.close()
+  shots = fs.readdirSync('handbook/media/shots').filter (file) -> file.endsWith '.png'
   scenes = JSON.parse fs.readFileSync('handbook/scenes.json','utf8')
+  assert.equal seen.size,shots.length + Object.keys(scenes).length
+  forEvery name in Object.keys(scenes)
+    forEvery ext in ['.png','.mp4']
+      assert.ok not fs.existsSync(join(root,'media/plates',name + ext))
   widths = waitForIt page.evaluate ((scenes) ->
     ctx = document.createElement('canvas').getContext('2d')
     overflow = []

@@ -33,7 +33,12 @@ pre code,pre{color:#eee8dc}table{border-collapse:collapse}th,td{padding:.7em;tex
 @media(max-width:960px){main{display:block;margin-top:0}aside{position:static;max-height:160px;margin-bottom:26px}nav{gap:14px}nav a{font-size:14px}}
 @media(max-width:620px){body{font-size:17px}ul,ol{padding-left:1.3em}header{gap:10px}}
 .plate,.terminal{padding:0;overflow:hidden;background:#101117;box-shadow:0 12px 36px #0002}
-.plate video,.terminal img{display:block;width:100%;height:auto}
+.plate svg,.terminal img{display:block;width:100%;height:auto}
+@keyframes earvin-flow{from{stroke-dashoffset:80}to{stroke-dashoffset:-1050}}
+@media screen{
+  .plate .flow{animation:earvin-flow 3s linear var(--phase) infinite paused}
+  .plate.visible.playing .flow{animation-play-state:running}
+}
 .plate figcaption,.terminal figcaption{margin:0;background:#17171b;border-top:1px solid var(--rule)}
 .terminal figcaption{padding:14px 20px}
 .bar{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:12px 18px;color:var(--gold);font:600 14px/1.4 system-ui}

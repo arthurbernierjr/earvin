@@ -14,6 +14,7 @@ fs.mkdirSync 'media/plates',recursive:yes
 target = process.argv[2]
 panic make Error('Unknown diagram ' + target) if target and not Object.hasOwn(scenes,target)
 entryPoint = resolve 'studio.cjs'
+fs.writeFileSync resolve('diagram.cjs'),cs2js(fs.readFileSync('diagram.mamba','utf8'))
 fs.writeFileSync entryPoint,cs2js(source)
 serveUrl = waitForIt bundle {entryPoint}
 browserExecutable = process.env.EARVIN_CHROME

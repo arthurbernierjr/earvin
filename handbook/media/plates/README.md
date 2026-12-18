@@ -1,5 +1,5 @@
-# Still and moving diagrams
+# Optional Remotion exports
 
-Every scene in `../../scenes.json` has two files with the same stem. The PNG shows the complete idea before a reader presses play. The muted MP4 traces the direction of travel. A reader can also expand the labels below the diagram.
+This folder holds stills and silent six-second clips for presentations and other channels. Run the [studio instructions](../../README.md) with the scene name to refresh a pair. Check the labels and the direction of travel before using a clip.
 
-When a diagram changes, run the [studio instructions](../../README.md) for that scene by name. Compare the poster with the first and last frames and check that the labels still fit. Keep both files together when committing a revision.
+The handbook draws its own SVGs from the same scene descriptions. To inspect the website output, look under `artifacts/handbook/media/plates` after running `npm run docs` at the repository root.

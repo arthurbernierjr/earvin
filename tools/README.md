@@ -2,8 +2,7 @@
 Use this guide when checking the executable that npm installs or preparing
 the files a server owner will receive. It connects the compiler output to
 the package entry point, the Linux kit and the destination host check.
-The last section explains how to read the source offline and why the
-resulting handbook belongs in a private directory.
+The last section explains how to read and check the source offline.
 -->
 
 # Preparing the Earvin executable
@@ -27,4 +26,6 @@ Run `npm run kit -- /absolute/path/to/a-new-file.tgz` from the repository root. 
 
 ## Read offline
 
-Run `npm run docs` in a trusted checkout. [site.mamba](site.mamba) renders the authored Markdown and links to escaped copies of the source alongside each chapter. [manual.css](manual.css) keeps the diagrams and command blocks readable on phones. Open `artifacts/handbook/index.html` locally. This private reading copy includes source files and is unsuitable for public hosting.
+Run `npm run docs` in a trusted checkout. [site.mamba](site.mamba) renders the authored Markdown and links to escaped copies of the source alongside each chapter. [manual.css](manual.css) keeps the diagrams and command blocks readable on phones. Open `artifacts/handbook/index.html` locally. Check which source files are included before sharing a build from a private checkout.
+
+[visuals.mamba](visuals.mamba) places each SVG beside its instructions and gives the arrows unique IDs so multiple diagrams can share a chapter. [playback.mamba](playback.mamba) controls when the CSS animation runs. Test the diagrams, zoom links, transcripts and terminal screenshots with `node -r mambascript/register handbook/check.mamba` after installing Playwright Chromium.

@@ -1,3 +1,4 @@
 node_modules/
 studio.cjs
+diagram.cjs
 .cache/
