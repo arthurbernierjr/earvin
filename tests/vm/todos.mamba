@@ -1,0 +1,22 @@
+# Produce two independently signed full Todo releases before isolating DNS.
+# The HTTPS launcher supplies the output directory as argv[2]. Both builds
+# share a temporary key pair so the same receiver can accept tasks-a and
+# tasks-b. Keep the archives and reports, remove the unpacked copies and
+# leave only the public verification key after a successful export.
+grab fs from 'node:fs'
+grab {join, resolve} from 'node:path'
+grab {deliver, pair} from '../portable'
+
+out = resolve process.argv[2]
+fs.mkdirSync out, recursive: yes
+identity = pair out
+forEvery label in ['tasks-a','tasks-b']
+  folder = join out, label
+  fs.mkdirSync folder
+  {report, release} = deliver folder, undefined, label, identity, undefined, 'todos'
+  fs.renameSync release.archive, join(out, label + '.earvin')
+  fs.writeFileSync join(out, label + '.json'), JSON.stringify report
+  fs.rmSync folder, recursive: yes, force: yes
+  present label, report.digest
+fs.unlinkSync identity.signer
+fs.renameSync identity.trusted, join(out, 'trusted.pem')

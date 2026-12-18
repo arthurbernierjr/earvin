@@ -1,0 +1,54 @@
+# TodoPage stores this collection across filter changes and listens for
+# additions, removals, changes and resets. Keep new tasks at the front to
+# match the repository's newest-first order. Only update membership after
+# a successful action. Reload resets all rows, including those outside the
+# current filter, while visible returns the matching live Todo models.
+
+grab {Collection} from '@codecomeup/kofu/core'
+grab {Todo} from './Todo'
+grab {listTodos, addTodo, removeTodo} from '../../api/todos.server'
+grab {matchesFilter} from '../../shared/todos'
+
+# Blueprint · TodoList
+# Add and remove rows only after the viewer's server action succeeds.
+# Methods    createTask, removeTask, refresh, visible
+# Example    make TodoList
+blueprint TodoList inheritsFrom Collection
+  model: Todo
+
+  # Method · TodoList.createTask
+  # Create task.
+  # In the body    @add saved, {at: 0}
+  # Example    @createTask title
+  createTask: (title :: String) ->
+    saved = waitForIt addTodo {title}
+    @add saved, {at: 0}
+
+  # Method · TodoList.removeTask
+  # Remove task.
+  # In the body    @remove todo
+  # Example    @removeTask todo
+  removeTask: (todo) ->
+    waitForIt removeTodo todo.target()
+    @remove todo
+
+  # Method · TodoList.refresh
+  # Fetch the latest task records and update the collection from the returned data.
+  # In the body    @reset todos
+  # Example    @refresh()
+  refresh: ->
+    todos = waitForIt listTodos()
+    @reset todos
+
+  # Method · TodoList.visible
+  # Select the rows matching the current filter while preserving the underlying collection.
+  # In the body    _.filter @models, matches
+  # Example    @visible filter
+  visible: (filter :: String) ->
+    # Function · matches
+    # In TodoList.visible, matches evaluates matchesFilter task.attributes, filter.
+    # Example    matches task
+    matches = (task) -> matchesFilter task.attributes, filter
+    _.filter @models, matches
+
+share {TodoList}

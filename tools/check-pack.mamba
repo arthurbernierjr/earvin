@@ -1,0 +1,11 @@
+# Reject obsolete or unexpected compiler output before creating an npm
+# package. Never delete a developer's files to make a package look clean.
+grab fs from 'node:fs'
+grab {join} from 'node:path'
+forEvery folder in fs.readdirSync 'dist'
+  unless folder in ['cli','engine']
+    panic make Error "Unexpected distribution entry: #{folder}"
+  forEvery name in fs.readdirSync join('dist',folder)
+    source = join 'packages',folder,name.replace(/\.js$/,'.mamba')
+    unless name.endsWith('.js') and fs.existsSync(source) and fs.lstatSync(join('dist',folder,name)).isFile()
+      panic make Error "Review stale output in dist/#{folder}/#{name} before packing"

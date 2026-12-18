@@ -1,0 +1,57 @@
+# Adapt stdin to one running traffic session. Reconcile before accepting input,
+# then await each command so a later approval cannot overtake a pending stage.
+# Release JSON supplies the candidate. The console passes the archive digest
+# to approve, whereas resume and rollback return a token for confirm.
+# A command failure includes the current recovery state in its JSON reply.
+# The outer cleanup handles signals, explicit stop and a closed input pipe.
+#
+# Local foreground console. One line is one decision. Keep an active cafe
+# running after an invalid command or a rejected build. EOF ends the session.
+grab {createInterface} from 'node:readline'
+grab {traffic} from '../engine/traffic'
+
+# Use a JSON object for a candidate so paths with spaces work without a shell.
+command = (session, line) ->
+  return session.diagnose() if line is 'report'
+  return session.trace line.slice(6) if line.startsWith 'trace '
+  return session.releases() if line is 'releases'
+  return session.plan() if line is 'resume'
+  return session.plan line.slice(9) if line.startsWith 'rollback '
+  return session.confirm line.slice(8) if line.startsWith 'confirm '
+  return session.reconcile() if line is 'reconcile'
+  return session.status() if line is 'status'
+  return session.discard() if line is 'discard'
+  if line.startsWith 'approve '
+    [digest, id] = line.slice(8).split ' '
+    return session.promote digest, id
+  attempt
+    release = JSON.parse line
+  onFail
+    panic make Error 'Expected a release JSON object, status, report, trace ID, reconcile, approve SHA256 [ID], releases, rollback SHA256, resume, confirm TOKEN, discard or stop'
+  session.stage release
+
+# All stdout is one JSON object per line, suitable for humans or a local pipe.
+runTraffic = (port, publicKey, config) ->
+  session = traffic Number(port), publicKey, process.env, undefined, config
+  input = createInterface input: process.stdin, terminal: no
+  entries = input[Symbol.asyncIterator]()
+  close = -> input.close()
+  process.on 'SIGINT', close
+  process.on 'SIGTERM', close
+  attempt
+    present JSON.stringify waitForIt session.reconcile()
+    until no
+      {done, value} = waitForIt entries.next()
+      break if done or value is 'stop'
+      attempt
+        present JSON.stringify waitForIt command session, value
+      onFail issue
+        present JSON.stringify {ok: no, error: issue.message, recovery: session.releases().recovery}
+    return
+  regardless
+    process.off 'SIGINT', close
+    process.off 'SIGTERM', close
+    close()
+    waitForIt session.stop()
+
+share {runTraffic}

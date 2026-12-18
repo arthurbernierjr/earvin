@@ -1,0 +1,176 @@
+# Install an actual npm tarball in a new directory and compare its public CLI
+# against the built CLI. Neither package code nor the manifest may need siblings.
+# Run from the package root after compilation. Check the published file list
+# and invoke the installed binary for domain, pairing, recovery and traffic
+# operations. Delete the transferred archive before resuming, then kill the
+# controller and retry the original request in a new process. The retained
+# catalog must recover the live generation without a duplicate activation.
+grab fs from 'node:fs'
+grab {join} from 'node:path'
+grab {tmpdir} from 'node:os'
+grab {createInterface} from 'node:readline'
+grab {once} from 'node:events'
+grab {execFileSync, spawn, spawnSync} from 'node:child_process'
+grab assert from 'node:assert/strict'
+grab {withProject, bindings} from './fixture'
+grab {deliver} from './portable'
+grab {choosePort} from './acceptance/runtime'
+grab {withStore} from './acceptance/private'
+
+folder = fs.mkdtempSync join(tmpdir(), 'earvin-consumer-')
+attempt
+  result = execFileSync 'npm', ['pack', '--ignore-scripts', '--json', '--pack-destination', folder]
+  [archive] = JSON.parse result.toString()
+  forEvery file in archive.files
+    assert.doesNotMatch file.path, /(^|\/)secrets\.mamba$/i
+    assert.match file.path, /^(LICENSE|tools\/check-host\.mamba|docs\/(phases-00-01|phase-\d{2}(-performance|-tuning)?|linode|architecture|README)\.md|(?:packages\/(?:cli\/|engine\/)?|systemd\/|tools\/)?README\.md|package\.json|systemd\/earvin-(agent|receiver|edge|renew|monitor)\.service|systemd\/earvin-(renew|monitor)\.timer|dist\/(cli|engine)\/[\w-]+\.js|packages\/(cli|engine)\/[\w-]+\.(mamba|txt))$/
+  fs.writeFileSync join(folder, 'package.json'), '{"private":true}'
+  args = ['install', '--ignore-scripts', '--no-audit', '--no-fund', join(folder, archive.filename)]
+  execFileSync 'npm', args, cwd: folder, stdio: 'inherit'
+  cli = join folder, 'node_modules/.bin/earvin'
+  # The guided commands must work from the installed binary with an
+  # empty local profile store and no server access or project dependencies.
+  forEvery verb in ['releases','promote','discard','monitor','incidents','backup','backup-verify','restore']
+    fresh = spawnSync cli,[verb,'fresh.example.test'],{cwd:folder,env:Object.assign({},process.env,{HOME:folder,EARVIN_BACKUP_DIR:join(folder,'backups')}),encoding:'utf8'}
+    assert.equal fresh.status,1
+    expected = if verb in ['restore','backup-verify'] then /No recovery points/ otherwise /No saved host/
+    assert.match fresh.stderr,expected
+  present 'PASS installed releases, promotion, discard, monitoring, incidents, backup, verification and restore'
+  # Exercise the installed owner commands without a checkout or a live server.
+  installed = join folder, 'node_modules/@codecomeup/earvin'
+  assert.match fs.readFileSync(join(installed,'docs/phase-15.md'),'utf8'),/earvin restore/
+  forEvery name in ['agent','receiver']
+    unit = fs.readFileSync join(installed, 'systemd', 'earvin-' + name + '.service'), 'utf8'
+    assert.ok unit.includes 'dist/cli/earvin.js ' + name
+    assert.ok unit.includes 'NoNewPrivileges=yes'
+  forEvery unit in ['earvin-edge.service','earvin-renew.service','earvin-renew.timer','earvin-monitor.service','earvin-monitor.timer']
+    assert.ok fs.existsSync join(installed, 'systemd', unit)
+  site = join folder, 'site'
+  record = JSON.parse execFileSync cli, ['domain','init',site,'https://cafe.earvin.test','8080','127.0.0.1']
+  assert.deepEqual record, JSON.parse execFileSync cli, ['domain','records',site]
+  file = join folder, 'targets.json'
+  group = join folder, 'shared'
+  entries = [{origin:'https://cafe.earvin.test',port:8080,addresses:['127.0.0.1']},{origin:'https://todos.earvin.test',port:8081,addresses:['127.0.0.1']}]
+  fs.writeFileSync file, JSON.stringify entries
+  records = JSON.parse execFileSync cli, ['domain','init-many',group,file]
+  assert.deepEqual records[1], JSON.parse execFileSync cli, ['domain','records',group,'todos.earvin.test']
+  assert.ok JSON.parse(execFileSync(cli, ['domain','records',group])).ok
+  present 'PASS installed CLI · two independent domain records on a shared edge'
+  offline = join __dirname,'offline.mamba'
+  args = ['-r',require.resolve('mambascript/register'),'-r',offline,cli,'domain','status',group,'--html']
+  report = spawnSync process.execPath,args,{cwd:folder,encoding:'utf8',timeout:10000}
+  assert.equal report.status,1,report.stderr
+  assert.match report.stdout,/Site health/
+  assert.match report.stdout,/todos[.]earvin[.]test/
+  assert.doesNotMatch report.stdout,/earvin=|<script/
+  brief = spawnSync process.execPath,args.concat(['--quick']),{cwd:folder,encoding:'utf8',timeout:10000}
+  assert.equal brief.status,1,brief.stderr
+  assert.match brief.stdout,/Quick check/
+  assert.doesNotMatch brief.stdout,/earvin=|<script/
+  present 'PASS installed CLI · offline owner dashboard for two unconfigured sites'
+  # A separately installed timer invocation can reopen a prior CLI's journal.
+  read = (action) ->
+    flags = args.slice(0,6).concat([action,group])
+    outcome = spawnSync process.execPath,flags,{cwd:folder,encoding:'utf8',timeout:10000}
+    assert.equal outcome.status,1,outcome.stderr
+    JSON.parse outcome.stdout
+  assert.equal read('monitor').changes.length,2
+  assert.equal read('monitor').changes.length,0
+  assert.equal read('history').sites[1].checks,2
+  present 'PASS installed monitor · private journal, duplicate suppression and offline history'
+  auth = fs.mkdtempSync join(folder, 'host-')
+  execFileSync 'openssl', ['req','-x509','-newkey','rsa:2048','-nodes','-days','1','-subj','/CN=cafe.example','-keyout',join(auth,'host.key'),'-out',join(auth,'host.crt')], stdio: 'ignore'
+  invitation = join auth, 'invite'
+  issued = JSON.parse execFileSync cli, ['invite', auth, 'https://cafe.example', invitation], cwd: folder
+  assert.ok issued.expires > Date.now()
+  assert.equal fs.statSync(invitation).mode & 511, 384
+  assert.equal JSON.parse(execFileSync(cli, ['revoke', auth], {cwd: folder})).revoked, 1
+  present 'PASS installed CLI · both service units, private invitation and revocation'
+  {release} = deliver folder, cli
+  waitForIt withStore (env) ->
+    args = ['candidate', '--archive', release.archive, '--public-key', release.publicKey, '--expect', release.fingerprint, '--digest', release.digest, '--check', '--json']
+    forEvery mode in ['init', 'seed']
+      command = [cli, "state-#{mode}", "--approve-#{mode}", '--json'].concat args.slice(1, -2)
+      result = JSON.parse execFileSync(process.execPath, command, {env, cwd: folder, timeout: 15000})
+      assert.equal result.digest, release.digest
+    checked = JSON.parse execFileSync(process.execPath, [cli].concat(args), {env, cwd: folder, timeout: 15000})
+    assert.deepEqual checked, {state: 'checked', digest: release.digest, passes: 3}
+    present 'PASS installed CLI · private candidate'
+    # No source checkout or database credentials in command arguments.
+    keyFile = join folder,'offline.earvin-key'
+    fs.writeFileSync keyFile,require('node:crypto').randomBytes(32),mode:384
+    file = join folder,'snapshot.earvin-backup'
+    pins = args.slice(3,-2).concat ['--key-file',keyFile]
+    invokeRecovery = (parameters, bindings) ->
+      cmd = [cli].concat parameters,pins
+      JSON.parse execFileSync(process.execPath,cmd,{cwd:folder,env:bindings,timeout:30000})
+    saved = invokeRecovery ['backup','--archive',release.archive,'--out',file],env
+    recover = ['--backup',file,'--checksum',saved.checksum]
+    assert.equal invokeRecovery(['backup-verify'].concat(recover),{}).state,'authenticated'
+    outputPath = join folder,'new.earvin'
+    restored = invokeRecovery ['restore','--target','isolated','--out',outputPath].concat(recover),env
+    assert.equal restored.passes,3
+    assert.deepEqual fs.readFileSync(outputPath),fs.readFileSync(release.archive)
+    present 'PASS installed recovery · encrypted backup, offline verification and independent restored database'
+    # Exercise the installed traffic adapter from outside the source tree.
+    control = [cli, 'traffic', '--port', waitForIt choosePort(), '--public-key', release.publicKey, '--store', join(folder, 'retained')]
+    release.requestId = 'cafe-launch'
+    input = [JSON.stringify(release), "approve #{release.digest} cafe-launch", 'status', 'report', 'trace cafe-launch', ''].join '\n'
+    env.EARVIN_NGINX = process.env.EARVIN_NGINX if process.env.EARVIN_NGINX
+    output = execFileSync process.execPath, control, {input, env, cwd: folder, timeout: 30000, encoding: 'utf8'}
+    states = output.trim().split('\n').map (line) -> JSON.parse line
+    assert.deepEqual states.slice(0, 4).map((entry) -> entry.state), ['idle', 'ready', 'active', 'active']
+    assert.equal states[3].observed, release.digest
+    assert.equal states[4].health, 'healthy'
+    assert.equal states[4].serving, release.digest
+    assert.equal states[5].steps[0].phase, 'receiving'
+    assert.equal states[5].phase, 'active'
+    present 'PASS installed CLI · live report and deployment trace'
+    present 'PASS installed CLI · NGINX traffic approval, observation and shutdown on EOF'
+    # A different installed process resumes the exact artifact without
+    # the receiver's original .earvin file or an in-process release handle.
+    fs.unlinkSync release.archive
+    child = spawn process.execPath, control, {env, cwd: folder, timeout: 30000}
+    done = once child, 'exit'
+    inputLines = createInterface input: child.stdout
+    lines = inputLines[Symbol.asyncIterator]()
+    read = -> JSON.parse (waitForIt lines.next()).value
+    attempt
+      assert.equal (waitForIt read()).state, 'idle'
+      child.stdin.write 'releases\nresume\n'
+      assert.equal (waitForIt read()).retained[0].digest, release.digest
+      plan = waitForIt read()
+      assert.equal plan.action, 'resume'
+      assert.equal plan.digest, release.digest
+      child.stdin.write "confirm #{plan.approval}\nstatus\nreleases\n"
+      assert.equal (waitForIt read()).action, 'resume'
+      assert.equal (waitForIt read()).observed, release.digest
+      assert.deepEqual _.pluck((waitForIt read()).events, 'action'), ['promote', 'resume']
+      child.kill 'SIGKILL'
+    regardless
+      child.stdin.end() unless child.killed
+      waitForIt done
+    assert.equal child.signalCode, 'SIGKILL'
+    # The third process has no incoming archive. It must discover the live
+    # cafe and return the original deployment receipt without a second event.
+    input = [JSON.stringify(release), 'reconcile', 'releases', 'stop', ''].join '\n'
+    recovered = execFileSync process.execPath, control, {input, env, cwd: folder, timeout: 30000, encoding: 'utf8'}
+    [active, duplicate, checkedAgain, records] = recovered.trim().split('\n').map (line) -> JSON.parse line
+    assert.equal active.state, 'active'
+    assert.equal active.observed, release.digest
+    assert.equal active.generation, checkedAgain.generation
+    assert.equal duplicate.duplicate, yes
+    assert.equal duplicate.phase, 'active'
+    assert.deepEqual _.pluck(records.events, 'action'), ['promote', 'resume']
+    present 'PASS installed CLI · clean resume, SIGKILL, live reattachment and duplicate detection without incoming archive'
+  withProject ({root, run}) ->
+    flags = ['plan', '--bindings', bindings, '--json']
+    expected = JSON.parse run flags
+    actual = JSON.parse execFileSync(cli, flags, {cwd: root}).toString()
+    assert.deepEqual actual, expected
+    fs.unlinkSync join(root, 'earvin.mamba')
+    execFileSync cli, ['init'], cwd: root
+    execFileSync cli, ['doctor', '--bindings', bindings], cwd: root
+    present "PASS packaged CLI · #{archive.files.length} files · matching plan and signed transfer"
+regardless
+  fs.rmSync folder, recursive: yes, force: yes

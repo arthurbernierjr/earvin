@@ -1,0 +1,24 @@
+# Every sample includes the signed application, customer data and a fresh
+# destination. The final sample also undergoes the full restart drill.
+# Run the recovery rehearsal three times per app within one source setup.
+# Keep each snapshot's size and elapsed times, then summarize capture,
+# offline verification and restore separately. The rehearsal checks old
+# sessions and new writes after restarting the replacement PostgreSQL server.
+grab {mkdirSync,writeFileSync} from 'node:fs'
+grab {rehearse} from '../tests/acceptance/disaster'
+grab {summary} from './series'
+
+measure = ->
+  results = {}
+  forEvery application in ['goat-cafe','todos']
+    trials = waitForIt rehearse application,3
+    report = {trials}
+    forEvery name in ['backupMs','verifyMs','restoreMs']
+      report[name] = summary _.pluck(trials,name)
+    results[application] = report
+  mkdirSync 'artifacts/phase-16', recursive:yes
+  text = JSON.stringify results,nothing,2
+  writeFileSync 'artifacts/phase-16/recovery.json',text + '\n'
+  present text
+
+waitForIt measure()

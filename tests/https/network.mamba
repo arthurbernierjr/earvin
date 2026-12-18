@@ -1,0 +1,15 @@
+# Only within a freshly created network namespace, permit unprivileged
+# fixture listeners on the standard DNS, HTTP and HTTPS ports.
+# The launcher passes the parent's namespace ID followed by Bubblewrap
+# arguments. Verify that the namespace changed and contains only loopback
+# before changing the port threshold. Bring up lo and clear inherited and
+# ambient capabilities when passing control to Bubblewrap.
+grab fs from 'node:fs'
+grab assert from 'node:assert/strict'
+grab {execFileSync} from 'node:child_process'
+assert.match process.argv[2], /^net:\[\d+\]$/
+assert.notEqual fs.readlinkSync('/proc/self/ns/net'), process.argv[2]
+assert.deepEqual fs.readFileSync('/proc/net/dev','utf8').trim().split('\n').slice(2).map((line) -> line.split(':')[0].trim()), ['lo']
+execFileSync 'ip', ['link','set','lo','up']
+fs.writeFileSync '/proc/sys/net/ipv4/ip_unprivileged_port_start', '0'
+execFileSync 'setpriv', ['--inh-caps=-all','--ambient-caps=-all','bwrap'].concat(process.argv.slice(3)), stdio: 'inherit'

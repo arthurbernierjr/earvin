@@ -1,0 +1,428 @@
+# Run the six maintained deployment recipes with real local Git, npm,
+# PM2, Node and NGINX. Only the SSH boundary, root-owned paths, OS users
+# and systemd are replaced. No network dependencies or remote credentials.
+# Run after npm run build with PM2 and ss on PATH and EARVIN_NGINX set.
+grab fs from 'node:fs'
+grab {join,dirname} from 'node:path'
+grab {randomBytes,createHash} from 'node:crypto'
+grab {tmpdir} from 'node:os'
+grab {execFileSync,spawn,spawnSync} from 'node:child_process'
+grab {once} from 'node:events'
+grab assert from 'node:assert/strict'
+grab {setTimeout: sleep} from 'node:timers/promises'
+grab {cs2js} from 'mambascript'
+grab {choosePort} from './runtime'
+grab {guide} from '../../dist/cli/guide'
+grab {layout} from '../../dist/cli/ubuntu'
+
+# Compile the fixtures before creating the repositories. Neither app has a
+# compiler package, framework, special probe endpoint or installed runtime.
+api = cs2js '''
+  http = require 'node:http'
+  crypto = require 'node:crypto'
+  panic make Error 'No runtime value' unless process.env.APP_TOKEN
+  tag = crypto.createHash('sha256').update(process.env.APP_TOKEN).digest 'hex'
+  respond = (req,res) ->
+    res.statusCode = if req.url is '/healthz' then 200 otherwise 404
+    res.end tag
+  http.createServer(respond).listen Number(process.env.PORT),process.env.HOST
+  '''
+compileSite = cs2js '''
+  fs = require 'node:fs'
+  fs.mkdirSync 'dist/assets/deep', recursive:yes
+  fs.writeFileSync 'dist/index.html','<h1>Checkout</h1>'
+  fs.writeFileSync 'dist/assets/deep/design.css','body {color: gold}'
+  fs.writeFileSync 'dist/.env','private'
+  fs.writeFileSync 'dist/secrets.mamba','private'
+  fs.symlinkSync '/etc/hostname','dist/leak.txt'
+  '''
+compileApi = cs2js '''
+  fs = require 'node:fs'
+  panic make Error 'Build saw a binding' if process.env.APP_TOKEN
+  fs.copyFileSync 'source.cjs','server.cjs'
+  '''
+root = fs.mkdtempSync join(tmpdir(),'earvin-http-')
+unless /^[A-Za-z0-9_./-]+$/.test root
+  panic make Error 'Choose a temporary directory without shell metacharacters'
+nginx = process.env.EARVIN_NGINX or 'nginx'
+prefix = dirname dirname process.execPath
+env = {PATH:process.env.PATH,HOME:root,PM2_HOME:join(root,'.pm2'),npm_config_cache:join(root,'cache'),npm_config_offline:'true',TMPDIR:root}
+execute = (file,args,cwd = root,input) ->
+  execFileSync file,args,{cwd,env,input,timeout:90000,stdio:['pipe','pipe','pipe'],encoding:'utf8'}
+write = (name,body) -> fs.writeFileSync join(root,name),body
+write 'key','test key'
+write 'nginx.conf',"""
+  pid #{root}/pid;
+  error_log stderr warn;
+  worker_processes 1;
+  daemon off;
+  events { worker_connections 128; }
+  http {
+    # Reload closes old idle sockets while the synchronous SSH double
+    # blocks this test process. Make every probe a fresh connection.
+    keepalive_timeout 0;
+    access_log off;
+    client_body_temp_path body;
+    proxy_temp_path proxy;
+    fastcgi_temp_path fastcgi;
+    uwsgi_temp_path uwsgi;
+    scgi_temp_path scgi;
+    include #{root}/enabled/*;
+    include #{root}/conf/*.conf;
+  }
+  """
+fs.mkdirSync join(root,name) forEvery name in ['enabled','available','conf']
+args = ['-p',root,'-c',join(root,'nginx.conf')]
+daemon = spawn nginx,args,{env,stdio:'inherit'}
+
+# Use the production command body including the readiness gate, vhost
+# write and nginx -t. Keep all test artifacts in a disposable directory.
+exercise = (kind,entry,custom = no) ->
+  folder = if custom then 'showroom' otherwise if entry then 'entry' otherwise kind
+  host = folder + '.example.test'
+  base = join root,folder
+  project = join base,'project'
+  modules = join __dirname,'../../spec/todos/node_modules'
+  stack = kind in ['wardell','kofu-wardell','kofu','mambascript']
+  fs.mkdirSync base,recursive:yes
+  if kind in ['wardell','kofu-wardell']
+    scaffold = require join(modules,'@codecomeup/wardell/dist/scaffold.js')
+    cwd = process.cwd()
+    attempt
+      process.chdir base
+      scaffold 'project',kind is 'kofu-wardell'
+    regardless
+      process.chdir cwd
+  otherwise
+    fs.mkdirSync project
+  git = (args...) -> execute 'git',args,project
+  git 'init','-qb','main'
+  write folder + '/project/.gitignore',"secrets.mamba\n"
+  token = randomBytes(28).toString 'hex'
+  putToken = -> fs.writeFileSync join(project,'secrets.mamba'),"secrets =\n  APP_TOKEN: '#{token}'\nshare secrets"
+  options = ''
+  if kind is 'node'
+    options = "  uploads: yes\n  health: '/healthz'\n  secrets: ['APP_TOKEN']\n"
+    putToken()
+    if entry
+      options += "  entry: 'server.cjs'\n"
+      fs.writeFileSync join(project,'server.cjs'),api
+    otherwise
+      options += "  build: 'compile'\n  start: 'serve'\n"
+      fs.writeFileSync join(project,'source.cjs'),api
+      fs.writeFileSync join(project,'compile.cjs'),compileApi
+      fs.writeFileSync join(project,'package.json'),JSON.stringify {name:'app',version:'1.0.0',scripts:{compile:'node compile.cjs',serve:'node server.cjs'}}
+      execute 'npm',['install','--package-lock-only','--ignore-scripts','--offline','--no-audit'],project
+  otherwise if kind in ['wardell','kofu-wardell']
+    options = "  database: 'sqlite'\n"
+  otherwise if kind is 'mambascript'
+    code = """
+      http = require 'node:http'
+      server = http.createServer (request,response) -> response.end 'MambaScript'
+      server.listen Number(process.env.PORT),process.env.HOST
+      """
+    fs.writeFileSync join(project,'server.mamba'),code
+    fs.writeFileSync join(project,'package.json'),JSON.stringify {name:'simple',dependencies:{mambascript:'2.0.4'},scripts:{start:'mamba server.mamba'}}
+  otherwise if kind is 'kofu'
+    # Use the Kofu view and router from the notes fixture without Wardell.
+    view = join modules,'@codecomeup/wardell/starter/kofu'
+    fs.cpSync join(view,'app'),join(project,'app'),recursive:yes
+    fs.copyFileSync join(view,'client.mamba'),join(project,'client.mamba')
+    code = """
+      grab express from 'express'
+      grab {listen,serve} from '@codecomeup/kofu/server'
+      grab {routes} from './app/routes'
+      app = express()
+      context = -> {list: -> []}
+      app.use serve {routes,context}
+      listen app, Number(process.env.PORT)
+      """
+    fs.writeFileSync join(project,'main.mamba'),code
+    fs.writeFileSync join(project,'package.json'),JSON.stringify {name:'notes',dependencies:{'@codecomeup/kofu':'2.0.4',express:'5.3.0',mambascript:'2.0.4'},scripts:{build:'kofu build',start:'node dist/main.js'}}
+  otherwise
+    options = "  build: 'bundle'\n  output: 'dist'\n"
+    fs.writeFileSync join(project,'bundle.cjs'),compileSite
+    fs.writeFileSync join(project,'package.json'),JSON.stringify {name:'static',version:'1.0.0',scripts:{bundle:'node bundle.cjs'}}
+  source = """
+    app =
+      recipe: '#{kind}'
+      origin: 'https://#{host}'
+      repository: 'test/fixture'
+    """
+  if custom
+    source = source.replace "recipe: 'node'","recipe: 'showroom'\n  base: 'node'"
+  fs.writeFileSync join(project,'earvin.mamba'),source + '\n' + options + 'share app\n'
+  git 'add','.'
+  git '-c','user.name=Test','-c','user.email=dev@example.invalid','commit','-qm','app'
+  gitdir = join base,'source'
+  git 'clone','--quiet',project,gitdir
+  first = waitForIt choosePort()
+  second = waitForIt choosePort()
+  edge = waitForIt choosePort()
+  fs.writeFileSync join(base,'ports'),[first,second,edge].join(' ') + "\n"
+  recovering = no
+  approved = nothing
+  run = (target,label,cmd,data) ->
+    if label is 'guided rollback'
+      approved = -> run target,label,cmd,data
+    assert.ok not cmd.includes token
+    if label is 'Ubuntu installation'
+      fs.writeFileSync join(base,'owner'),target.id
+      return
+    if label is 'database and private environment'
+      fs.writeFileSync join(base,'production.env'),if recovering then data otherwise "KOFU_SESSION_KEY=#{randomBytes(48).toString('hex')}\n"
+      return
+    {web,git:account,base:remote,tools} = layout target.marker
+    if kind is 'static'
+      assert.ok not cmd.includes 'pm2 start'
+      assert.ok not cmd.includes 'pm2 save'
+    input = if data?.file then fs.readFileSync(data.file) otherwise data
+    script = cmd.slice cmd.indexOf('test "$(cat owner)"')
+    assert.ok script.startsWith 'test "$(cat owner)"'
+    script = script.replaceAll(remote,base).replaceAll(tools,prefix).replaceAll('/var/lib/' + account + '/project',gitdir).replaceAll('/var/lib/' + web,base)
+    script = script.replaceAll('/etc/nginx/sites-available',root + '/available').replaceAll('/etc/nginx/sites-enabled',root + '/enabled').replaceAll('/etc/nginx/conf.d',root + '/conf')
+    script = script.replaceAll('/run/earvin-sites.lock',root + '/lock').replaceAll('/etc/systemd/system/',root + '/')
+    script = script.replaceAll('chown ' + web + ':' + web,':').replaceAll('chown root:' + web,':').replaceAll('/.pm2/rpc.sock','/../.pm2/rpc.sock')
+    if label is 'recover Git tree'
+      script = script.replace("runuser -u #{account} -- tee",'tee')
+    # Resolve these dependencies offline from the locked Todo fixture.
+    # Plain Node and static still exercise real npm installation above.
+    if stack
+      script = script.replace('web npm install --no-package-lock --no-audit --no-fund','cp -a "' + modules + '" node_modules')
+    script = script.replaceAll("install -d -m700 -o #{web} -g #{web}",'install -d -m700')
+    assert.ok not /sudo|runuser|chown|\/opt\/|\/var\/lib\/|\/etc\/nginx/.test script
+    prologue = """
+      read -r first second edge < ports
+      web() { env "$@" 8>&- 9>&-; }
+      repo() { git "$@"; }
+      nginx() { #{nginx} -p #{root} -c #{root}/nginx.conf "$@"; }
+      systemctl() {
+        if test -f stale-reload; then unlink stale-reload; return 0; fi
+        if test -f reject-reload; then unlink reject-reload; return 1; fi
+        if test "$1" = reload; then nginx -s reload; sleep 0.25; fi; }
+      """
+    result = execute 'bash',['--norc','-euo','pipefail','-c',prologue + '\n' + script],base,input
+    result.trim()
+  answers = ['192.0.2.4',join(root,'key'),host]
+  io =
+    home: root
+    pack: -> Buffer.alloc 0
+    run: run
+    say: (line) -> assert.ok not line.includes token
+    ask: -> answers.shift()
+  assert.ok waitForIt guide project,[],io
+  unless kind is 'static'
+    dump = join root,'.pm2/dump.pm2'
+    assert.equal fs.statSync(dump).mode & 511,384
+    assert.ok JSON.parse(fs.readFileSync(dump,'utf8')).some (entry) -> entry.name is 'earvin-' + first or entry.name is 'earvin-' + second
+  url = 'http://127.0.0.1:' + edge
+  # Use the actual health script and NGINX on every recipe. In the private
+  # static fixture briefly move the entry file aside, then put it back
+  # before the original rollback tests. No public site is disturbed.
+  assert.ok waitForIt guide 'monitor',[host],io
+  assert.ok waitForIt guide 'incidents',[host],io
+  if kind is 'static'
+    index = join fs.readFileSync(join(base,'active'),'utf8').split(' ')[0],'index.html'
+    fs.renameSync index,index + '.paused'
+    attempt
+      assert.equal waitForIt guide('monitor',[host],io),no
+      assert.equal waitForIt guide('incidents',[host],io),no
+    regardless
+      fs.renameSync index + '.paused',index
+    assert.ok waitForIt guide 'monitor',[host],io
+    assert.ok waitForIt guide 'incidents',[host],io
+  # Prove the rollback reads the server, independent of Git and folder state.
+  # A second activation of the same build must be reversible too.
+  assert.ok waitForIt guide 'history',[host],io
+  assert.equal waitForIt guide('rollback',[host],io),no
+  restore = ->
+    answers = [host]
+    assert.ok waitForIt guide 'rollback',[host],io
+    assert.equal answers.length,0
+  if kind is 'static'
+    assert.equal waitForIt (waitForIt fetch url).text(),'<h1>Checkout</h1>'
+    assert.equal (waitForIt fetch url + '/assets/deep/design.css').status,200
+    forEvery path in ['/leak.txt','/.env','/earvin.mamba','/secrets.mamba','/bundle.cjs','/package.json']
+      assert.equal (waitForIt fetch url + path).status,404
+    # Simulate the one-line marker left by a pre-history Earvin client.
+    markerFile = join base,'active'
+    original = fs.readFileSync(markerFile,'utf8').split('\n')[0]
+    fs.writeFileSync markerFile,original + '\n'
+    indexFile = join original.split(' ')[0],'index.html'
+    fs.writeFileSync join(project,'bundle.cjs'),compileSite.replace('Checkout','Sold out')
+    git 'add','bundle.cjs'
+    git '-c','user.name=Test','-c','user.email=dev@example.invalid','commit','-qm','Change checkout'
+    answers = ['update',host]
+    assert.ok waitForIt guide project,[],io
+    readPage = -> (waitForIt fetch url).text()
+    assert.equal waitForIt readPage(),'<h1>Sold out</h1>'
+    # Neither an unhealthy fallback nor a rejected reload may advance
+    # the history or leave a replacement route on disk.
+    live = fs.readFileSync markerFile,'utf8'
+    assert.match live,/imported r1/
+    assert.match live,/deploy r2/
+    fs.renameSync indexFile,indexFile + '.away'
+    waitForIt assert.rejects restore(),{status:80}
+    fs.renameSync indexFile + '.away',indexFile
+    fs.writeFileSync join(base,'reject-reload'),'once'
+    waitForIt assert.rejects restore(),{status:80}
+    assert.equal fs.readFileSync(markerFile,'utf8'),live
+    assert.equal waitForIt readPage(),'<h1>Sold out</h1>'
+    waitForIt restore()
+    # Replaying an approved command after the activation must fail closed.
+    assert.throws approved,{status:79}
+    assert.equal waitForIt readPage(),'<h1>Checkout</h1>'
+    waitForIt restore()
+    assert.equal waitForIt readPage(),'<h1>Sold out</h1>'
+    present 'PASS static npm build, nested assets, rollback and redo through NGINX'
+  otherwise if stack
+    response = waitForIt fetch url
+    assert.equal response.status,200
+    body = waitForIt response.text()
+    if kind is 'mambascript'
+      assert.equal body,'MambaScript'
+    otherwise if kind is 'wardell'
+      assert.match body,/Wardell is running/
+    otherwise
+      assert.match body,/html/i
+    if kind in ['wardell','kofu-wardell']
+      assert.ok fs.existsSync join(base,'data/app.sqlite')
+    present 'PASS',kind,'production startup and HTTP through NGINX'
+  otherwise
+    verify = ->
+      assert.equal waitForIt (waitForIt fetch url + '/healthz').text(),createHash('sha256').update(token).digest('hex')
+      assert.ok not fs.readFileSync(join(root,'.pm2/dump.pm2'),'utf8').includes token
+    waitForIt verify()
+    oldToken = token
+    token = randomBytes(28).toString 'hex'
+    putToken()
+    answers = ['update',host]
+    assert.ok waitForIt guide project,[],io
+    waitForIt verify()
+    updated = token
+    waitForIt restore()
+    token = oldToken
+    waitForIt verify()
+    waitForIt restore()
+    token = updated
+    waitForIt verify()
+    # Stop only the disposable PM2 daemon. The saved list must bring the
+    # second slot back with the replacement secret and the same route.
+    if folder is 'node'
+      execute 'pm2',['kill']
+      execute 'pm2',['resurrect']
+      forEvery attemptNo in [1..60]
+        response = waitForIt fetch url + '/healthz'
+        break if response.ok
+        waitForIt sleep 200
+      waitForIt verify()
+      present 'PASS PM2 saved update survived process-manager restart'
+    # A failed deployment that consumed a previous slot must invalidate
+    # rollback even if its build has the same commit as the working app.
+    if custom
+      io.run = (target,label,cmd,data) ->
+        run target,label,cmd.replace('web pm2 delete','exit 75\nweb pm2 delete'),data
+      answers = ['update',host]
+      waitForIt assert.rejects guide(project,[],io),{status:75}
+      io.run = run
+      assert.equal waitForIt guide('rollback',[host],io),no
+      waitForIt verify()
+    present 'PASS',folder,'custom HTTP readiness, loopback binding and replacement secrets'
+
+  # Lose the entire site directory, repository and deployment profile in
+  # this isolated fixture. Feed the actual captured pack back through the
+  # Ubuntu restore scripts. Keep the existing test listeners for other sites.
+  if kind is 'node'
+    fs.writeFileSync join(base,'uploads/photo.txt'),'original'
+  assert.ok waitForIt guide 'backup',[host],io
+  assert.ok waitForIt guide 'backup-verify',[host],io
+  profile = join root,'.config/earvin/hosts',host + '.json'
+  {web} = layout JSON.parse(fs.readFileSync(profile)).marker
+  fs.unlinkSync profile
+  if kind isnt 'static'
+    execute 'pm2',['delete','earvin-' + first]
+    fs.unlinkSync join(root,'conf',web + '.conf')
+  fs.unlinkSync join(root,'enabled',web)
+  fs.renameSync base,base + '-lost'
+  fs.mkdirSync base
+  fs.writeFileSync join(base,'ports'),[first,second,edge].join(' ') + "\n"
+  recovering = yes
+  answers = ['Fresh Ubuntu','192.0.2.5',join(root,'key'),host]
+  assert.ok waitForIt guide 'restore',[host],io
+  assert.equal JSON.parse(fs.readFileSync(profile)).ip,'192.0.2.5'
+  assert.equal execute('git',['rev-parse','HEAD'],gitdir).trim(),fs.readFileSync(join(base,'active'),'utf8').split('\n')[0].split(' ')[1]
+  if kind is 'node'
+    assert.equal fs.readFileSync(join(base,'uploads/photo.txt'),'utf8'),'original'
+  route = if kind is 'node' then url + '/healthz' otherwise url
+  response = waitForIt fetch route
+  assert.equal response.status,200
+  if kind is 'node'
+    assert.equal waitForIt response.text(),createHash('sha256').update(token).digest('hex')
+  present 'PASS',folder,'encrypted backup and replacement site through NGINX'
+  # A candidate must stay private through a conflicting update, then
+  # become the exact live build without refetching or rebuilding.
+  project = join base + '-lost','project'
+  execute 'git',['remote','set-url','origin',project],gitdir
+  if kind is 'static'
+    fs.writeFileSync join(project,'bundle.cjs'),compileSite.replace('Checkout','Restocked')
+    git 'add','bundle.cjs'
+    git '-c','user.name=Test','-c','user.email=dev@example.invalid','commit','-qm','Restock'
+  stage = (version) ->
+    answers = ['stage',version,'Stock update',host]
+    guide project,[],io
+  before = fs.readFileSync join(base,'active'),'utf8'
+  assert.ok waitForIt stage '1.0.0'
+  assert.ok waitForIt guide 'releases',[host],io
+  answers = ['update',host]
+  waitForIt assert.rejects guide(project,[],io),{status:81}
+  assert.equal fs.readFileSync(join(base,'active'),'utf8'),before
+  if kind is 'static'
+    assert.equal waitForIt readPage(),'<h1>Sold out</h1>'
+  ticket = fs.readFileSync join(base,'candidate')
+  if folder is 'node'
+    # A successful reload command alone cannot prove a new worker serves.
+    fs.writeFileSync join(base,'stale-reload'),'once'
+    answers = [host]
+    waitForIt assert.rejects guide('promote',[host],io),{status:80}
+    assert.equal fs.readFileSync(join(base,'active'),'utf8'),before
+  answers = [host]
+  assert.ok waitForIt guide 'promote',[host],io
+  # Simulate losing power between publishing the activation row and
+  # removing the ticket. A stale receipt must not prevent rollback.
+  fs.writeFileSync join(base,'candidate'),ticket
+  assert.equal waitForIt guide('promote',[host],io),no
+  assert.match fs.readFileSync(join(base,'active'),'utf8'),/ 1\.0\.0 /
+  if kind is 'static'
+    assert.equal waitForIt readPage(),'<h1>Restocked</h1>'
+  waitForIt restore()
+  if kind is 'static'
+    assert.equal waitForIt readPage(),'<h1>Sold out</h1>'
+  waitForIt assert.rejects stage('1.0.0'),{status:82}
+  assert.ok waitForIt stage '1.0.1'
+  if folder is 'node'
+    # Stop after PM2 deletion. The next discard must re-save safely.
+    io.run = (target,label,cmd,data) ->
+      run target,label,cmd.replace('web pm2 save --force','false'),data
+    answers = [host]
+    waitForIt assert.rejects guide('discard',[host],io),{status:83}
+    io.run = run
+  answers = [host]
+  assert.ok waitForIt guide 'discard',[host],io
+  assert.equal waitForIt guide('promote',[host],io),no
+  assert.equal (waitForIt fetch route).status,200
+  present 'PASS',folder,'private stage, promote, rollback, duplicate guard and discard'
+attempt
+  waitForIt exercise 'static',no
+  waitForIt exercise 'node',no
+  waitForIt exercise 'node',yes
+  waitForIt exercise 'node',no,yes
+  forEvery recipe in ['mambascript','wardell','kofu-wardell','kofu']
+    waitForIt exercise recipe,no
+regardless
+  if daemon.exitCode is nothing
+    done = once daemon,'exit'
+    daemon.kill 'SIGQUIT'
+    waitForIt done
+  if fs.existsSync join(root,'.pm2/pm2.pid')
+    spawnSync 'pm2',['kill'],{env,timeout:10000}
+  fs.rmSync root,recursive:yes,force:yes

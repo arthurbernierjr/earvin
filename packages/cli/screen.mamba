@@ -1,0 +1,71 @@
+# Terminal-only presentation. The same deployment prompts accept plain
+# lines on a pipe. Never echo a host address or identity path in a TTY.
+# Menus wrap at the ends and cancel without accepting a default action.
+gold = '\x1b[1;38;5;221m'
+white = '\x1b[1;97m'
+dim = '\x1b[38;5;248m'
+reset = '\x1b[0m'
+logo = '''
+  ███████╗ █████╗ ██████╗ ██╗   ██╗██╗███╗   ██╗
+  ██╔════╝██╔══██╗██╔══██╗██║   ██║██║████╗  ██║
+  █████╗  ███████║██████╔╝██║   ██║██║██╔██╗ ██║
+  ██╔══╝  ██╔══██║██╔══██╗╚██╗ ██╔╝██║██║╚██╗██║
+  ███████╗██║  ██║██║  ██║ ╚████╔╝ ██║██║ ╚████║
+  ╚══════╝╚═╝  ╚═╝╚═╝  ╚═╝  ╚═══╝  ╚═╝╚═╝  ╚══╝
+  '''
+
+# Give each interactive run its own cursor and input stream. Restore
+# cooked mode before SSH might ask the operator to verify a host key.
+display = (input,output) ->
+  write = (text) -> output.write text
+  write "\n#{gold}  " + logo.replaceAll('\n','\n  ') + "#{reset}\n"
+  write "  #{dim}CODE COME UP    /    DEPLOYMENT CONSOLE              0.1#{reset}\n\n"
+  say = (text) ->
+    forEvery line in text.split '\n'
+      if / (online|ready|active|responding)$/.test line
+        write "  \x1b[1;38;5;120m✓#{reset}  #{line}\n"
+      otherwise if / (down|missing assets)$/.test line
+        write "  #{gold}!  #{line}#{reset}\n"
+      otherwise
+        write "  #{gold}│#{reset}  #{line}\n"
+    return
+  ask = (title, choices, hidden = no) ->
+    write "\n  #{white}#{title}#{reset}\n"
+    index = 0
+    value = ''
+    draw = ->
+      forEvery label, i in choices
+        prefix = if i is index then gold + '  ❯ ' otherwise dim + '    '
+        write prefix + label + reset + '\n'
+      write "  #{dim}↑ ↓  Move     Enter  Select     Esc  Cancel#{reset}"
+    if choices then draw() otherwise write "  #{gold}› #{reset}"
+    input.setRawMode yes
+    attempt
+      stream = input.iterator destroyOnReturn:no
+      loop
+        answer = waitForIt stream.next()
+        panic make Error 'Cancelled' if answer.done
+        key = answer.value.toString()
+        panic make Error 'Cancelled' if key in ['\x03','\x04','\x1b']
+        if key in ['\r','\n']
+          write '\n\n'
+          break
+        if choices
+          step = if key is '\x1b[A' then -1 otherwise if key is '\x1b[B' then 1 otherwise 0
+          index = (index + step + choices.length) % choices.length
+          write "\r\x1b[#{choices.length}A"
+          draw()
+        otherwise
+          if key is '\x7f'
+            value = value.slice 0,-1
+          otherwise if /^[ -~]+$/.test key
+            value += key
+          shown = if hidden then '•'.repeat(Math.min(12,value.length)) otherwise value
+          write "\r\x1b[2K  #{gold}› #{reset}#{shown}"
+      if choices then choices[index] otherwise value.trim()
+    regardless
+      input.setRawMode no
+      waitForIt stream.return()
+  {ask,say}
+
+share {display}

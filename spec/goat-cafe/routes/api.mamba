@@ -1,0 +1,28 @@
+# createCafe mounts this router independently of the selected database
+# and frontend. Registration and login are the only public API calls.
+# Wardell verifies the bearer token before dispatching every route inside
+# authenticated, including menu reads. Keep methods and path parameters
+# aligned with app/utilities and the endpoint inventory in earvin.mamba.
+grab {router} from '@codecomeup/wardell'
+grab accounts from '../controllers/accounts.mamba'
+grab menu from '../controllers/menu.mamba'
+grab orders from '../controllers/orders.mamba'
+
+api = router '/api'
+
+api.post '/users', accounts.register
+api.post '/users/login', accounts.login
+
+api.authenticated ->
+  api.get '/users/check-token', accounts.expiration
+
+  api.get '/items', menu.sendMenu
+  api.get '/items/:id', menu.show
+
+  api.get '/orders/cart', orders.cart
+  api.post '/orders/cart/items/:id', orders.add
+  api.put '/orders/cart/qty', orders.change
+  api.post '/orders/cart/checkout', orders.checkout
+  api.get '/orders/history', orders.history
+
+share api

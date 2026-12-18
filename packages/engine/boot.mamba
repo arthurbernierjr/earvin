@@ -1,0 +1,38 @@
+# worker.mamba sets the extracted application as the working directory and
+# passes a JSON task in argv. Resolve the application dependencies from that
+# directory while using the supervisor's store checks for every task.
+# Only a compatible serving task calls app.start. The loopback preload sends
+# the bound port over IPC. Setup results and startup failures travel over the
+# same channel as short codes that candidate.mamba translates for operators.
+#
+# This entry runs only in the private worker. Load the release's locked pg,
+# compiler and Wardell app factory. The supervisor never imports project code.
+grab {createRequire} from 'node:module'
+grab {resolve} from 'node:path'
+grab {prepare} from './store'
+
+# Verify the same app instance that will open the listener. An offline
+# action must finish closing its pool before acknowledging success.
+boot = ->
+  load = createRequire resolve 'package.json'
+  load 'mambascript/register'
+  {Client} = load 'pg'
+  task = JSON.parse process.argv[2]
+  app = waitForIt load('./app.mamba') process.env
+  result = waitForIt prepare Client, app, process.env, task
+  unless result is 'compatible'
+    waitForIt app.stop()
+    process.send {result}
+    return
+  stop = -> app.stop()
+  process.once 'SIGTERM', stop
+  process.once 'SIGINT', stop
+  address = waitForIt app.start()
+  present "Wardell listening at http://127.0.0.1:#{address.port}"
+
+# A driver exception can contain a URI, password or server detail. Only
+# forward a fixed code. Process exit releases any failed startup resources.
+attempt
+  waitForIt boot()
+onFail issue
+  process.send {result: 'database'}, -> process.exit 1

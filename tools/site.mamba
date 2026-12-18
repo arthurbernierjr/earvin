@@ -1,0 +1,103 @@
+# Build the private handbook under artifacts/handbook from the root README
+# and selected files in seven source directories. Marked accepts authored
+# HTML, so use a trusted checkout. Escape source listings before embedding.
+# Mirror the directory tree and preserve source extensions in page names
+# so chapter links, folder indexes and the stylesheet work from disk.
+# Visual step placements and rendered media are kept in handbook/.
+grab {decorate,plate} from './visuals.mamba'
+grab fs from 'node:fs'
+grab {join,dirname,relative,extname} from 'node:path'
+grab {marked} from 'marked'
+
+out = 'artifacts/handbook'
+write = (file,body) ->
+  target = join out,file
+  fs.mkdirSync dirname(target),recursive:yes
+  fs.writeFileSync target,body
+escape = (value) -> value.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;')
+pages = ['README.md','package.json','package-lock.json']
+walk = (dir) ->
+  forEvery entry in fs.readdirSync(dir,{withFileTypes:yes})
+    continue if entry.name.startsWith('.') or entry.name in ['node_modules','secrets.mamba']
+    path = join dir,entry.name
+    if entry.isDirectory()
+      walk path
+    otherwise if entry.isFile() and (extname(path) in ['.md','.mamba','.service','.timer','.css'] or path in ['spec/goat-cafe/package.json','spec/goat-cafe/package-lock.json','spec/todos/package.json','spec/todos/package-lock.json','tests/acceptance/bindings.json','packages/cli/template.txt'])
+      pages.push path
+walk dir forEvery dir in ['docs','packages','systemd','spec','benchmarks','tests','tools']
+html = (file) -> file.replace(/[.]md$/,'') + '.html'
+
+# Source names include the original extension, so the page for a controller
+# is easy to distinguish from its directory overview in the same tab.
+frame = (file,title,body,toc) ->
+  prefix = relative dirname(file),'.'
+  base = if prefix then prefix + '/' otherwise ''
+  """
+  <!doctype html><html lang="en"><head><meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>#{escape title} · Earvin</title><link rel="stylesheet" href="#{base}manual.css"><script defer src="#{base}playback.js"></script></head>
+  <body><a class="skip" href="#read">Skip to content</a>
+  <header><a class="brand" href="#{base}index.html"><b>≋</b> EARVIN</a>
+  <nav><a href="#{base}README.html#guided-ubuntu-deployment">Deploy</a><a href="#{base}docs/architecture.html">Architecture</a><a href="#{base}docs/README.html">Guides</a><a href="#{base}README.html#follow-a-release-through-the-source">Source tour</a></nav></header>
+  <main id="read"><aside>#{toc}</aside><article><small>#{escape file}</small>#{body}</article></main>
+  <footer><a href="#read">Back to top ↑</a>Code Come Up · Earvin 0.1.0-beta.1</footer></body></html>
+  """
+
+render = (file) ->
+  source = fs.readFileSync file,'utf8'
+  toc = []
+  folder = join dirname(file),'README.md'
+  if folder isnt file
+    toc.push '<a href="README.html">← In this folder</a>'
+  if file.endsWith '.md'
+    body = marked.parse source
+    title = body.match(/<h1>(.+?)<\/h1>/)?[1] orElse file
+    rewrite = (all,path) ->
+      return all if /^(https?:|mailto:|#)/.test path
+      [part,fragment] = path.split '#'
+      part += 'README.md' if part.endsWith '/'
+      suffix = if fragment then '#' + fragment otherwise ''
+      'href="' + html(part) + suffix + '"'
+    body = body.replace /href="([^"]+)"/g,rewrite
+    used = make Set()
+    heading = (all,level,label) ->
+      name = label.replace /<[^>]+>/g,''
+      slug = name.toLowerCase().replace(/[^a-z0-9 -]/g,'').replace(/ +/g,'-')
+      id = slug
+      id += '-more' while used.has id
+      used.add id
+      toc.push '<a href="#' + id + '">' + name + '</a>'
+      '<h' + level + ' id="' + id + '">' + label + '</h' + level + '>'
+    body = body.replace /<h([23])>(.*?)<\/h\1>/g,heading
+    body = decorate file,body
+    body = body.replaceAll('<table>','<div class="scroll"><table>').replaceAll('</table>','</table></div>')
+    if file.endsWith 'README.md'
+      children = pages.filter (child) -> child isnt file and (dirname(child) is dirname(file) or (child.endsWith('/README.md') and dirname(dirname(child)) is dirname(file)))
+      if children.length
+        body += '<h2>Open a file</h2>'
+        forEvery child in children.sort()
+          name = relative dirname(file),child
+          body += '<a class="file" href="' + html(name) + '">' + escape(name) + '</a>'
+  otherwise
+    title = file
+    body = '<h1>' + escape(file.split('/').at(-1)) + '</h1><pre>' + escape(source) + '</pre>'
+  write html(file),frame(file,title,body,toc.join(''))
+
+fs.cpSync 'handbook/media',join(out,'media'),recursive:yes
+write 'playback.js',require('mambascript').cs2js(fs.readFileSync('tools/playback.mamba','utf8'))
+render file forEvery file in pages
+write 'manual.css',fs.readFileSync('tools/manual.css')
+cover = """
+  <h1>Bring an Ubuntu VM.<br><em>Let Earvin cook.</em></h1>
+  <p>Choose your cloud provider. Share one VM across your projects, save setup time and keep hosting costs in your hands. The guided CLI works over SSH with no Earvin agent.</p>
+  #{plate('firstsite','')}
+  <a class="chapter" href="README.html#your-first-site-on-ubuntu">Before your first deploy <b>↗</b><span>Choose a domain, set up SSH, create Ubuntu, point DNS and connect GitHub.</span></a>
+  <a class="chapter" href="README.html#guided-ubuntu-deployment">Start with earvin . <b>↗</b><span>Connect Ubuntu, deploy from GitHub and check the result.</span></a>
+  <a class="chapter" href="README.html#back-up-a-guided-site">Recover a guided site <b>↗</b><span>Verify an encrypted copy and rehearse a restore before a server fails.</span></a>
+  <a class="chapter" href="docs/linode.html">Advanced server setup <b>↗</b><span>Install the signed receiver for approval, rollback and recovery.</span></a>
+  <a class="chapter" href="docs/architecture.html">Trace one release <b>↗</b><span>Follow a signed archive from your laptop to a worker.</span></a>
+  <a class="chapter" href="docs/README.html">Operate and recover <b>↗</b><span>Inspect a switch, restore a database or diagnose an expired certificate.</span></a>
+  <a class="chapter" href="README.html#follow-a-release-through-the-source">Read the code <b>↗</b><span>Explore the engine, CLI, examples, tests and service definitions.</span></a>
+"""
+write 'index.html',frame('Operator handbook','Handbook',cover,'<small>PUBLIC BETA<br>0.1.0-beta.1</small>')
+present pages.length,'manual and source pages plus the handbook cover'

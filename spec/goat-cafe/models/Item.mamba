@@ -1,0 +1,19 @@
+# Each dish belongs to a category. The seed identifies it by category
+# and name together, so different sections may reuse the same dish name.
+# Cart.add reads the current integer price here when it creates a line.
+# Later menu edits leave the price on an existing line or receipt intact.
+grab {Model} from '@codecomeup/wardell'
+
+# Store the live menu price independently of the quotes on existing orders.
+blueprint Item inheritsFrom Model
+  @text 'name'
+  @text 'emoji'
+  @belongsTo 'category'
+  @integer 'priceCents', min: 0, max: 1000000
+  @unique ['category', 'name']
+  @timestamps()
+
+  # price converts a burger priced at 595 cents to 5.95 dollars.
+  price: -> @priceCents / 100
+
+share Item

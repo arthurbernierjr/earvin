@@ -1,0 +1,96 @@
+# Compare a trusted local route-aware fixture with today's signed applications.
+# Run after building Earvin. Never use a bundle from an untrusted source.
+# Supply a cafe.earvin.test bundle in argv[2]. The two earlier and two
+# current workers share one database, menu and customer cart. Alternate
+# the pairs for reads and edits, including a single-worker edit control.
+# A compiled checkout in argv[3] adds engine comparisons after all four
+# private workers have stopped.
+grab fs from 'node:fs'
+grab {join} from 'node:path'
+grab {randomUUID} from 'node:crypto'
+grab assert from 'node:assert/strict'
+grab {startCandidate} from '../dist/engine/candidate'
+grab {withStore, setup} from '../tests/acceptance/private'
+grab {releases} from '../tests/acceptance/twins'
+grab {request} from '../tests/acceptance/contract'
+grab {series, percentile} from './series'
+
+bundle = process.argv[2]
+assert.ok bundle, 'Supply the directory of an earlier trusted local VM fixture.'
+site = 'https://cafe.earvin.test'
+readRelease = (label) ->
+  {digest, provenance} = JSON.parse fs.readFileSync join(bundle, label + '.json')
+  assert.equal provenance.candidate.origin, site
+  assert.ok provenance.candidate.routes, 'Rebuild the baseline with a signed route list.'
+  assert.equal provenance.application, 'goat-cafe'
+  archive: join(bundle, label + '.earvin')
+  publicKey: join(bundle, 'trusted.pem')
+  digest: digest
+  fingerprint: provenance.plan
+
+# All four candidates must agree about the same dishes and the same cart.
+# Both versions must preserve every dish, revision, price and cart edit.
+compare = (calls) ->
+  first = calls[0]
+  token = waitForIt first 'POST', '/api/users', 200, nothing, name: 'Bench', email: "#{randomUUID()}@example.com", password: randomUUID()
+  menu = waitForIt first 'GET', '/api/items', 200, token
+  forEvery call in calls
+    assert.deepEqual (waitForIt call 'GET', '/api/items', 200, token), menu
+  burger = _.find menu, (item) -> item.name is 'Hamburger'
+  cart = '/api/orders/cart'
+  initial = waitForIt first 'POST', "#{cart}/items/#{burger._id}", 200, token
+  trials = []
+  measure = (offset) ->
+    select = (index) -> calls[offset + (index % 2)]
+    readMenu = (index) ->
+      send = select index
+      dishes = waitForIt send 'GET', '/api/items', 200, token
+      assert.equal dishes.length, 22
+      assert.equal dishes[0]._id, burger._id
+    edit = (send, index) ->
+      qty = if index % 2 is 0 then 2 otherwise 1
+      order = waitForIt send 'PUT', cart + '/qty', 200, token, itemId: burger._id, newQty: qty
+      assert.equal order._id, initial._id
+      assert.equal order.totalQty, qty
+      assert.equal Math.round(order.orderTotal * 100), qty * 595
+    label = if offset is 0 then 'original' otherwise 'updated'
+    reads = waitForIt series 6, 100, readMenu
+    edits = waitForIt series 1, 100, (index) -> edit select(index), index
+    single = waitForIt series 1, 100, (index) -> edit calls[offset], index
+    trials.push {label, reads, edits, single}
+  # Each version goes first twice and second twice in adjacent pairs.
+  forEvery offset in [0, 2, 2, 0, 2, 0, 0, 2]
+    waitForIt measure offset
+  medians = {}
+  forEvery label in ['original', 'updated']
+    medians[label] = {}
+    forEvery metric in ['reads', 'edits', 'single']
+      rounds = []
+      forEvery trial in trials when trial.label is label
+        rounds = rounds.concat trial[metric].roundsPerSecond
+      assert.equal rounds.length, 20
+      medians[label][metric] = percentile rounds, 0.5
+  {trials, medians}
+
+exercise = (a, b) ->
+  withStore (env) ->
+    builds = [readRelease('r042'), readRelease('r044'), a.release, b.release]
+    waitForIt setup a.release, env
+    workers = []
+    attempt
+      forEvery build in builds
+        workers.push waitForIt startCandidate build, env
+      calls = workers.map (worker) -> request worker.status().origin
+      result = waitForIt compare calls
+      result.digests = _.pluck builds, 'digest'
+      result.node = process.version
+    regardless
+      waitForIt worker.stop() forEvery worker in workers
+    if process.argv[3]
+      result.paired = waitForIt require('./paired').paired process.argv[3], builds[0], builds[2], env
+    output = 'artifacts/phase-11-optimized'
+    fs.mkdirSync output, recursive: yes
+    fs.writeFileSync join(output, 'paired.json'), JSON.stringify(result, nothing, 2) + '\n'
+    present result.medians
+
+waitForIt releases exercise, no, site

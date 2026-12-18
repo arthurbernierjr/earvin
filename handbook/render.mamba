@@ -1,0 +1,32 @@
+# Bundle once and render all diagrams from the same Remotion timeline.
+# Run with Node and the MambaScript register hook in the studio directory.
+fs = require 'node:fs'
+{resolve,join} = require 'node:path'
+{cs2js} = require 'mambascript'
+{bundle} = require '@remotion/bundler'
+{selectComposition,renderMedia,renderStill,openBrowser} = require '@remotion/renderer'
+scenes = JSON.parse fs.readFileSync('scenes.json','utf8')
+source = 'scenes = ' + JSON.stringify(scenes) + '\n' + fs.readFileSync('scene.mamba','utf8')
+fs.mkdirSync 'media/plates',recursive:yes
+target = process.argv[2]
+panic make Error('Unknown diagram ' + target) if target and not Object.hasOwn(scenes,target)
+entryPoint = resolve 'studio.cjs'
+fs.writeFileSync entryPoint,cs2js(source)
+serveUrl = waitForIt bundle {entryPoint}
+browserExecutable = process.env.EARVIN_CHROME
+puppeteerInstance = waitForIt openBrowser 'chrome',{browserExecutable}
+base = {serveUrl,browserExecutable,puppeteerInstance}
+attempt
+  forEvery name in Object.keys scenes
+    continue if process.argv[2] and process.argv[2] isnt name
+    inputProps = {name}
+    composition = waitForIt selectComposition Object.assign({},base,{id:'Earvin',inputProps})
+    options = Object.assign {},base,{composition,inputProps}
+    dest = resolve 'media/plates',name
+    if target or not fs.existsSync(dest + '.png')
+      waitForIt renderStill Object.assign({},options,{frame:28,output:dest+'.png',imageFormat:'png'})
+    if target or not fs.existsSync(dest+'.mp4')
+      waitForIt renderMedia Object.assign({},options,{codec:'h264',crf:17,pixelFormat:'yuv420p',imageFormat:'png',concurrency:3,outputLocation:dest+'.mp4',muted:yes})
+    present name
+regardless
+  waitForIt puppeteerInstance.close {silent:yes}

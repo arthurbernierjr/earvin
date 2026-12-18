@@ -1,0 +1,35 @@
+# Rebuild dependencies, compiled code and test evidence locally. Keep operator
+# credentials, signed app archives and recovery data out of the source tree.
+node_modules/
+dist/
+.wardell/
+.earvin/
+.earvin-local/
+operator.json
+*.invite
+known_hosts
+.cache/
+coverage/
+/artifacts
+*.log
+*.tgz
+.env*
+secrets.mamba
+*.pem
+*.key
+*.sqlite*
+*.local
+.DS_Store
+
+*.earvin
+
+*.earvin-backup
+*.earvin-key
+.earvin-recovery-*/
+*.pgdump
+*.mongo.gz
+earvin-verify-*/
+
+# Plaintext settings from local recovery drills
+production.env
+runtime.env

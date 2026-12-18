@@ -1,0 +1,147 @@
+# The CLI calls render for domain status or history with --html. Live cards
+# distinguish a homepage sample from a full walk. The history timeline uses
+# the saved check time and transition labels, including stale or missing data.
+# Keep the two report shapes aligned with status.mamba and monitor.mamba.
+# The template directly interpolates validated fields. Keep free-form errors,
+# certificate contents and application responses out of the rendering path.
+#
+# A self-contained operator snapshot. Only validated hostnames, timestamps,
+# fixed status labels, hex digests and UUIDs reach the markup. No scripts,
+# fonts, tracking, external requests, form actions or embedded app responses.
+
+# Explain the next action without guessing which dependency caused a failure.
+guidance = (site) ->
+  notes = []
+  notes.push 'Check the ownership TXT and both address records. Renewal needs a fresh DNS proof.' if site.dns is 'failed'
+  notes.push 'Inspect the local HTTPS listener and its certificate chain.' if site.certificate is 'unverified'
+  notes.push 'The certificate is in its renewal window. Check the renewal timer.' if site.certificate is 'due'
+  notes.push 'Check the private release report, signed origin and database readiness.' if site.application is 'unverified'
+  notes.push 'The release changed or stopped responding during this check. Take a fresh snapshot.' if site.application is 'unstable'
+  notes.push 'Compare the configured routes and certificate with the active release before refreshing the edge.' if site.config is 'mismatch'
+  notes.push 'Inspect the page, asset and access checks with the domain probe.' if site.routes is 'failed'
+  notes.push 'The homepage links to this release. Run full status to check the other pages, assets and access rules.' if site.routes is 'homepage'
+  if notes.length then notes.join(' ') otherwise 'The local HTTPS pages match the active release.'
+
+# Each result has a text label so the photograph of this moment remains
+# legible in monochrome and when read aloud by assistive technology.
+card = (site) ->
+  label = if site.ok then 'Healthy' otherwise 'Review'
+  label = 'Passed' if site.ok and site.routes is 'homepage'
+  check = (name, value, expected) ->
+    tone = if value is expected then 'pass' otherwise if value is 'unchecked' then 'skip' otherwise 'warn'
+    "<li class='#{tone}'><span>#{name}</span><strong>#{value}</strong></li>"
+  steps = [
+    check('DNS',site.dns,'verified')
+    check('TLS',site.certificate,'valid')
+    check('App',site.application,'ready')
+    check('Config',site.config,'current')
+    check('Routes',site.routes,if site.routes is 'homepage' then 'homepage' otherwise 'verified')
+  ]
+  expiry = if site.expires then site.expires.slice(0,10) otherwise 'Unknown'
+  release = "<p class='hold'>Release unconfirmed</p>"
+  if site.release
+    {digest,generation} = site.release
+    release = """
+    <details><summary>Release <code>#{digest.slice(0,12)}</code></summary>
+    <dl><dt>Archive SHA-256</dt><dd>#{digest}</dd>
+    <dt>Generation</dt><dd>#{generation}</dd></dl></details>
+    """
+  """
+  <article class='#{label}'>
+    <header><span class='badge'>#{label}</span><time>#{site.measuredAt.slice(11,19)} UTC</time></header>
+    <h2>#{site.host}</h2>
+    <ul>#{steps.join ''}</ul>
+    <p class='note'>#{guidance site}</p>
+    #{release}
+    <footer>Certificate expires <b>#{expiry}</b></footer>
+  </article>
+  """
+
+# Build the timeline from fixed transition labels. The snapshot can be
+# stale even if the last sample passed, so show its timestamp explicitly.
+timeline = (site) ->
+  utc = (value) -> value.slice(0,19).replace('T',' ') + ' UTC'
+  label = if site.state is 'clear' then 'Healthy' otherwise 'Review'
+  detail = '<p>No observations yet. Run domain monitor.</p>'
+  if site.at
+    last = if site.since then "#{site.issues.join(', ')} · Failed checks · #{Number site.checks} since #{utc site.since}" otherwise 'No issues at the last observation.'
+    events = site.events.map (event) ->
+      issues = event.issues.join ', '
+      if event.kind is 'recovered'
+        issues = "Resolved · #{event.before.join ', '}"
+      otherwise if event.kind is 'changed'
+        issues = "#{event.before.join ', '} → #{issues}"
+      """
+      <li class="event #{event.kind}"><strong>#{event.kind} · #{event.mode}</strong>
+      <time datetime="#{event.at}">#{utc event.at}</time><p>#{issues}</p></li>
+      """
+    log = if events.length then "<ol>#{events.join ''}</ol>" otherwise '<p>No transitions recorded.</p>'
+    detail = """
+    <p class="note">#{last}</p>
+    <dl><dt>Latest check · #{site.mode}</dt><dd>#{utc site.at}</dd>
+    <dt>Latest full check</dt><dd>#{utc site.fullAt}</dd></dl>
+    #{log}
+    """
+  """
+  <article class="#{label}"><header><span class="badge">#{site.state}</span></header>
+  <h2>#{site.host}</h2>#{detail}</article>
+  """
+
+# The snapshot is portable. Opening it after an outage cannot contact
+# the edge or silently refresh a stale verdict.
+render = (report) ->
+  {healthy,sites} = report
+  countLabel = if report.mode is 'quick' then 'Passed' otherwise 'Healthy'
+  title = if report.mode is 'quick' then 'Quick check' otherwise 'Site health'
+  date = sites[0].measuredAt
+  intro = 'Checked from this server. Run the command again for a fresh reading.'
+  draw = card
+  if report.mode is 'history'
+    title = 'Incident history'
+    date = report.at
+    countLabel = 'Clear'
+    intro = 'Saved observations, newest first. Stale means the last check is at least five minutes old or the clock moved back.'
+    draw = timeline
+  """
+  <!doctype html>
+  <html lang="en"><head><meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Earvin · #{title}</title>
+  <style>
+  *{box-sizing:border-box}body{margin:0;color:#f7f3eb;background:radial-gradient(ellipse at 76% 0%,#251e104d,transparent 60%),#09090a;font:16px/1.5 system-ui,sans-serif}
+  main{max-width:1240px;padding:clamp(20px,5vw,65px);margin:auto}
+  header,.brand,.intro,footer,summary{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+  .brand,header,li,footer,.count,.hold,summary,dt{font:600 12px/1.5 ui-monospace,monospace;text-transform:uppercase;letter-spacing:.07em}
+  .brand{border-bottom:1px solid #504631;padding-bottom:20px;color:#ffd570}
+  .brand b{font:900 20px system-ui;letter-spacing:.13em;display:flex;align-items:center;gap:12px}
+  .brand b:before{content:'';display:block;width:22px;height:4px;background:currentColor;transform:skew(-19deg);box-shadow:0 -8px,0 8px}
+  .intro{margin:44px 0 32px}h1,h2,p,dd{margin:0}h1{font-size:clamp(38px,6vw,70px);letter-spacing:-.045em;line-height:1.1}
+  .intro p,.note{max-width:58ch;color:#ccc6ba;margin-top:12px}.count{color:#ffd570}.count b{display:block;font:700 36px system-ui}
+  section{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,470px),1fr));gap:20px;align-items:start}
+  article{--accent:#83e1c5;min-width:0;border:1px solid #393739;background:linear-gradient(130deg,#191819,#101012);border-radius:18px;padding:clamp(18px,2.5vw,32px)}
+  .Review{--accent:#ffd570;border-color:#8a713d}.badge,.note:before{color:var(--accent)}
+  .badge:before,li:before{content:'';display:inline-block;background:currentColor;height:8px;width:8px;border-radius:50%;margin-right:9px}
+  time,li span,footer,dt{color:#b6b0a6}h2{overflow-wrap:anywhere;font-size:clamp(21px,2.3vw,30px);margin:14px 0 26px;letter-spacing:-.025em}
+  ul{display:grid;grid-template-columns:repeat(5,1fr);padding:0;margin:0 0 22px;list-style:none}
+  li{position:relative;text-align:center;font-size:11px;letter-spacing:0;color:#83e1c5}
+  li:before{display:block;margin:0 auto 10px;box-shadow:0 0 0 4px #242526,0 0 0 5px currentColor}
+  li:not(:last-child):after{content:'';position:absolute;top:4px;left:calc(50% + 12px);width:calc(100% - 24px);height:1px;background:#514e4b}
+  .warn,.hold{color:#ffd570}.skip{color:#aaa}li strong{display:block;text-transform:capitalize;font-size:12px}
+  .note{min-height:3em;font-size:15px;margin-bottom:18px}details,.hold{border-block:1px solid #373436;padding:15px 0}
+  summary{cursor:pointer}summary:after{content:'+'}details[open] summary:after{content:'−'}
+  summary code,dd{color:#ffd570;text-transform:none;overflow-wrap:anywhere;font:14px/1.5 monospace}
+  dt{margin-top:12px}footer{margin-top:18px;text-transform:none;letter-spacing:0}footer b{color:#e5dfd5}
+  @media(max-width:550px){ul{display:block}li{display:flex;gap:12px;align-items:center;padding:5px 0}li strong{margin-left:auto}li:before{margin:0 4px}li:after{display:none}.intro{margin-top:26px}.count b{display:inline;font-size:18px;margin-right:8px}}
+  ol{list-style:none;padding:0;margin:26px 0 0}.event{display:block;text-align:left;border-top:1px solid #373436;padding:14px 0 14px 18px;border-left:2px solid #ffd570;color:#ffd570}
+  .event:before,.event:after{display:none!important}.event p{color:#f7f3eb;font-size:15px}.event time{font-size:12px;display:block;margin:3px 0}.recovered{border-color:#83e1c5;color:#83e1c5}
+  </style></head><body><main>
+  <div class="brand"><b>Earvin</b><span>Private snapshot / #{date.slice(0,10)} UTC</span></div>
+  <div class="intro"><div><h1>#{title}</h1>
+  <p>#{intro}</p></div>
+  <div class="count"><b>#{healthy} / #{sites.length}</b>#{countLabel}</div></div>
+  <section aria-label="Checked sites">#{sites.map(draw).join ''}</section>
+  </main></body></html>
+  """
+
+share {render}

@@ -1,0 +1,26 @@
+# Keep planning, packaging and private execution in the same coverage run.
+# Each require registers cases with node:test against the compiled engine.
+# This list determines which tests run together. The packed consumer, HTTPS
+# and VM exercises have their own entry points and manage their own services.
+require './planning.mamba'
+require './guide.mamba'
+require './release.mamba'
+require './candidate.mamba'
+require './interrupt.mamba'
+require './storage.mamba'
+
+require './remote.mamba'
+
+require './menu.mamba'
+require './observe.mamba'
+
+require './domain.mamba'
+require './monitor.mamba'
+require './incidents.mamba'
+
+require './diagnostics.mamba'
+
+require './routes.mamba'
+
+require './backup.mamba'
+require './rescue.mamba'

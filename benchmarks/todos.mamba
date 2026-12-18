@@ -1,0 +1,58 @@
+# Benchmark actual authenticated Kofu requests over verified TLS. Keep the
+# read set constant and serialize writes to the same revisioned task.
+# Create one twenty-task board for six readers and one writer. Every
+# toggle must advance the revision exactly once and the final list must
+# contain that revision. The separate workload assigns each worker a
+# distinct viewer and checks every returned ID against that viewer's board.
+grab assert from 'node:assert/strict'
+grab {writeFileSync} from 'node:fs'
+grab {viewer} from '../tests/acceptance/tasks'
+grab {series} from './series'
+
+workload = (origin) ->
+  call = waitForIt viewer origin
+  forEvery index in [1..20]
+    item = waitForIt call 'addTodo', {title: "Task #{index}"}
+  read = ->
+    tasks = waitForIt call 'listTodos'
+    assert.equal tasks.length, 20
+    assert.ok tasks.some (row) -> row.id is item.id and row.revision is item.revision
+  toggle = ->
+    before = item
+    change = {id: before.id, revision: before.revision, done: not before.done}
+    item = waitForIt call 'setDone', change
+    assert.equal item.id, before.id
+    assert.equal item.revision, before.revision + 1
+    assert.equal item.done, change.done
+  measure = ->
+    reads = waitForIt series 6, 100, read
+    edits = waitForIt series 1, 100, toggle
+    waitForIt read()
+    {tasks: 20, reads, edits}
+  measure
+
+compare = (origin) ->
+  run = waitForIt workload origin
+  result = waitForIt run()
+  writeFileSync 'artifacts/https/todos-phase-16.json', JSON.stringify(result, nothing, 2) + '\n'
+  present 'Todo HTTPS', result
+
+# Six different users cannot coalesce requests with each other. Each
+# worker checks every task against the set it created for its own board.
+separate = (origin) ->
+  readers = []
+  forEvery person in [1..6]
+    call = waitForIt viewer origin
+    ids = make Set()
+    forEvery index in [1..20]
+      item = waitForIt call 'addTodo', {title: "Viewer #{person} task #{index}"}
+      ids.add item.id
+    readers.push {call,ids}
+  read = (index, workerId) ->
+    owner = readers[workerId]
+    rows = waitForIt owner.call 'listTodos'
+    assert.equal rows.length, 20
+    assert.ok rows.every (row) -> owner.ids.has row.id
+  -> {reads:waitForIt series 6, 100, read}
+
+share {compare, workload, separate}

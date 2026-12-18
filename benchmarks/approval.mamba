@@ -1,0 +1,71 @@
+# Measure the local cost of replacing A with B. EARVIN_REFERENCE supplies
+# executable traffic code from a trusted, built checkout. Both controllers
+# must emit switching and checking in order so their intervals line up.
+# Reuse one signed pair, database and port. Start each trial with a fresh
+# catalog, activate A and discard its timestamps. Time staging separately
+# so work moved out of approval remains visible in the total for B.
+# Check the observed digest and two activation events after timing ends.
+# Run previous, current, current, previous four times and save all samples
+# and per-controller summaries in artifacts/phase-16/approval.json.
+# Remote transfer and concurrent customer traffic are outside this workload.
+grab assert from 'node:assert/strict'
+grab fs from 'node:fs'
+grab {resolve,join} from 'node:path'
+grab {releases} from '../tests/acceptance/twins'
+grab {withStore,setup} from '../tests/acceptance/private'
+grab {choosePort} from '../tests/acceptance/runtime'
+grab {roundTo,summary} from './series'
+grab {traffic} from '../dist/engine/traffic'
+
+reference = process.env.EARVIN_REFERENCE
+assert.ok reference,'Set EARVIN_REFERENCE to the previous trusted build'
+assert.notEqual fs.realpathSync(reference),fs.realpathSync(resolve('.'))
+versions = {previous:require(join(resolve(reference),'dist/engine/traffic')).traffic,current:traffic}
+measure = (a,b) ->
+  waitForIt withStore (env) ->
+    waitForIt setup a.release,env
+    port = Number waitForIt choosePort()
+    trials = []
+    trial = (version,slot) ->
+      times = {}
+      store = join a.destination,'..','approval-' + slot
+      progress = (phase) -> times[phase] = performance.now()
+      owner = versions[version] port,a.release.publicKey,env,missing,{store,progress}
+      attempt
+        waitForIt owner.stage a.release
+        waitForIt owner.promote a.release.digest
+        times = {}
+        started = performance.now()
+        waitForIt owner.stage b.release
+        began = performance.now()
+        result = waitForIt owner.promote b.release.digest
+        ended = performance.now()
+        assert.ok began <= times.switching and times.switching <= times.checking and times.checking <= ended
+        assert.equal result.observed,b.release.digest
+        assert.equal (waitForIt owner.status()).observed,b.release.digest
+        assert.equal owner.releases().events.length,2
+        trials.push
+          version: version
+          stage: roundTo(began - started)
+          approval: roundTo(ended - began)
+          total: roundTo(ended - started)
+          throughArchive: roundTo(times.switching - began)
+          handoff: roundTo(times.checking - times.switching)
+          drainAndCommit: roundTo(ended - times.checking)
+      regardless
+        waitForIt owner.stop()
+    forEvery slot in [0...16]
+      version = if slot % 4 in [0,3] then 'previous' otherwise 'current'
+      waitForIt trial version,slot
+    report = {trials}
+    forEvery version in ['previous','current']
+      rows = trials.filter (row) -> row.version is version
+      assert.equal rows.length,8
+      report[version] = {}
+      forEvery field in ['stage','approval','total','throughArchive','handoff','drainAndCommit']
+        report[version][field] = summary _.pluck(rows,field)
+      present version,report[version]
+    fs.mkdirSync 'artifacts/phase-16',recursive:yes
+    fs.writeFileSync 'artifacts/phase-16/approval.json',JSON.stringify(report,nothing,2) + '\n'
+
+waitForIt releases measure

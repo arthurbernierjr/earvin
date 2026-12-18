@@ -1,0 +1,152 @@
+# A snapshot pairs the signed release with a PostgreSQL dump and its seeded
+# marker. Before pg_dump, compare the full database identity, including the
+# signed model fingerprint, and verify the challenge with both runtime keys.
+# Keep the returned checksum and release pins separately from the backup.
+#
+# backup-verify authenticates the envelope and archive and compares the
+# enclosed marker offline. A legacy archive without a layout reports
+# 'unrecorded' and can be restored, but cannot supply a new snapshot.
+# Restore checks the keys before createdb, then compares the marker read
+# from the restored dump and starts a private candidate against that store.
+# Only a successful rehearsal publishes the archive. If a later step fails
+# after creation, leave the new database isolated for inspection.
+grab fs from 'node:fs'
+grab {spawnSync} from 'node:child_process'
+grab {join} from 'node:path'
+grab {digest} from './source'
+grab {readArchive,receive} from './archive'
+grab {startCandidate} from './candidate'
+grab {proof,identityOf} from './store'
+grab {loadKey,publish,encrypt,decrypt,dumpLimit} from './vault'
+
+# Use the same database in libpq and Wardell. Reject ambiguous connection
+# overrides. Never include a connection URI in process arguments or errors.
+connection = (env) ->
+  attempt
+    uri = make URL env.POSTGRES_URI
+    query = uri.searchParams
+    keys = Array.from query.keys()
+    unless uri.protocol in ['postgres:','postgresql:'] and not uri.hash and keys.every((key) -> key in ['host','port','sslmode']) and make Set(keys).size is keys.length
+      panic make Error 'Unsupported connection'
+    host = query.get('host') or uri.hostname
+    database = uri.pathname.slice 1
+    port = query.get('port') or uri.port or '5432'
+    local = host.startsWith('/') or host in ['localhost','127.0.0.1']
+    ssl = query.get('sslmode') or 'verify-full'
+    unless /^[a-zA-Z0-9_.-]+$/.test(database) and uri.username and /^[0-9]+$/.test(port) and (ssl is 'verify-full' or (local and ssl is 'disable')) and not host.includes(',') and host and (not query.has('host') or host.startsWith('/')) and not (query.has('port') and uri.port)
+      panic make Error 'Invalid connection'
+    unless env.SECRET and env.KOFU_SESSION_KEY and env.SECRET isnt env.KOFU_SESSION_KEY
+      panic make Error 'Missing bindings'
+    uri.searchParams.set 'sslmode',ssl
+    pg =
+      PGHOST: host
+      PGPORT: port
+      PGDATABASE: database
+      PGUSER: decodeURIComponent uri.username
+      PGPASSWORD: decodeURIComponent uri.password
+      PGPASSFILE: '/dev/null'
+      PGSSLMODE: ssl
+      PGCONNECT_TIMEOUT: '5'
+    {pg,uri}
+  onFail
+    panic make Error 'Check POSTGRES_URI, TLS mode and both independent runtime keys'
+
+# The owner chooses an installed PostgreSQL toolchain. Suppress stdout
+# and stderr on failure because diagnostics can contain connection details.
+run = (env, pg, tool, args, input) ->
+  bin = join (env.EARVIN_PG_BIN or '/usr/lib/postgresql/16/bin'),tool
+  result = spawnSync bin,['--no-password'].concat(args),{env:pg,input,maxBuffer:dumpLimit,timeout:180000}
+  unless result.status is 0 and result.stdout.length <= dumpLimit
+    panic make Error "PostgreSQL #{tool} failed. Check connectivity, permissions, tool version and size limits"
+  result.stdout
+
+# Compare all seven fields before running pg_dump or createdb. An older
+# signed release has no layout. Keep its previous snapshots recoverable,
+# but never label them layout-checked or create a new one from that release.
+checkIdentity = (marker, provenance) ->
+  {schema,origin,versions} = provenance.candidate
+  {identity,seeded} = marker
+  attempt
+    hash = provenance.layout orElse JSON.parse(identity)[6]
+    expected = identityOf provenance.application,schema,origin,versions,hash
+    valid = seeded is yes and /^[a-f0-9]{64}$/.test(hash) and identity is expected
+  onFail
+    valid = no
+  unless valid
+    panic make Error 'The release and seeded database model layout must match'
+  if provenance.layout? then 'matched' otherwise 'unrecorded'
+
+# Only online operations have the application keys needed to verify this proof.
+validate = (marker, env) ->
+  unless proof(env,marker.challenge,marker.identity) is marker.seal
+    panic make Error 'The release, seeded database and runtime keys must match'
+
+# Only the database identity and its keyed challenge are returned. No
+# customer data enters the receipt, the shell or the process environment.
+readMarker = (env, pg) ->
+  sql = "SELECT json_build_object('identity',identity,'challenge',challenge,'seal',proof,'seeded',seeded) FROM public.earvin_state WHERE singleton"
+  data = run env,pg,'psql',['-X','-qAt','-v','ON_ERROR_STOP=1','-c',sql]
+  attempt
+    JSON.parse data
+  onFail
+    panic make Error 'Missing or invalid Earvin state marker'
+
+# The source can disappear after this step. Store the returned checksum
+# separately so an older, otherwise valid snapshot cannot be substituted.
+backup = (flags, env, release, key) ->
+  archive = readArchive flags['--archive']
+  {publicKey,fingerprint} = release
+  {provenance} = receive archive,publicKey,fingerprint,release.digest
+  {pg} = connection env
+  marker = readMarker env,pg
+  unless checkIdentity(marker,provenance) is 'matched'
+    panic make Error 'Rebuild the release with a signed model layout before taking a new backup'
+  validate marker,env
+  dump = run env,pg,'pg_dump',['--format=custom','--no-tablespaces']
+  bytes = encrypt key,archive,dump,marker
+  publish flags['--out'],bytes
+  {state:'backed-up',checksum:digest(bytes),digest:release.digest,bytes:bytes.length}
+
+# Create an exclusively named database. Never clean, drop, overwrite,
+# initialize or seed an existing one. A failed rehearsal stays isolated.
+restore = (flags, env, release, data, provenance) ->
+  target = flags['--target']
+  unless typeof target is 'string' and /^[a-z][a-z0-9_]{0,62}$/.test target
+    panic make Error 'Use a new lowercase database name of up to 63 characters'
+  {pg,uri} = connection env
+  validate data.marker,env
+  run env,pg,'createdb',['--maintenance-db',pg.PGDATABASE,'--template','template0',target]
+  attempt
+    pg.PGDATABASE = target
+    run env,pg,'pg_restore',['--dbname',target,'--single-transaction','--no-owner','--no-privileges','--no-tablespaces'],data.dump
+    marker = readMarker env,pg
+    unless JSON.stringify(marker) is JSON.stringify(data.marker)
+      panic make Error 'Restored marker mismatch'
+    uri.pathname = '/' + target
+    bindings = {POSTGRES_URI:uri.href,SECRET:env.SECRET,KOFU_SESSION_KEY:env.KOFU_SESSION_KEY}
+    app = waitForIt startCandidate release,bindings
+    passes = app.status().passes
+    waitForIt app.stop()
+    publish flags['--out'],data.archive
+    {state:'restored',target,passes,digest:release.digest,checksum:flags['--checksum'],created:data.created}
+  onFail
+    panic make Error 'Restore incomplete. Keep the new database isolated for inspection. Traffic was not switched'
+
+# The recovery CLI requires the original release pins and an independent
+# public key even when checking a backup offline with no database.
+operate = (command, flags, env = process.env) ->
+  if flags['--out'] and fs.lstatSync(flags['--out'],throwIfNoEntry:no)
+    panic make Error 'Choose an unused output path'
+  key = loadKey flags['--key-file']
+  release = {publicKey:flags['--public-key'],digest:flags['--digest'],fingerprint:flags['--expect']}
+  return backup flags,env,release,key if command is 'backup'
+  data = decrypt flags['--backup'],key,flags['--checksum']
+  release.archive = data.archive
+  {provenance} = receive data.archive,release.publicKey,release.fingerprint,release.digest
+  layout = checkIdentity data.marker,provenance
+  if command is 'backup-verify'
+    return {state:'authenticated',layout,digest:release.digest,checksum:flags['--checksum'],created:data.created,application:provenance.application}
+  panic make Error 'Expected restore' unless command is 'restore'
+  waitForIt restore flags,env,release,data,provenance
+
+share {operate}

@@ -1,0 +1,78 @@
+# Guided sites use SSH for each observation. Keep the entire journal on
+# the workstation. One database per profile makes inventory pruning and
+# writer locks independent for sibling sites on the same VM.
+grab fs from 'node:fs'
+grab {join} from 'node:path'
+grab timers from 'node:timers/promises'
+grab {monitor,history} from '../engine/monitor'
+
+# A history lookup never creates a database or changes permissions.
+location = (home,id,reading) ->
+  dir = join home,'.config','earvin','incidents-' + id
+  unless reading
+    fs.mkdirSync dir,recursive:yes,mode:448
+  info = fs.lstatSync dir,throwIfNoEntry:no
+  if info and (not info.isDirectory() or info.uid isnt process.getuid() or (info.mode & 63))
+    panic make Error 'Keep the incident directory private and owned by your local account.'
+  dir
+
+# A recovery has no remaining issues, so show the previous failure.
+describe = (event) ->
+  before = event.before.join(', ')
+  after = event.issues.join(', ')
+  if event.kind is 'changed' then before + ' → ' + after otherwise after or before
+
+# An old sample cannot establish current availability after a gap.
+timeline = (host,dir,say) ->
+  say host + ' · incident history · UTC'
+  # An interrupted first transaction may leave an empty SQLite file.
+  file = fs.lstatSync join(dir,'monitor.sqlite'),throwIfNoEntry:no
+  unless file?.size
+    say 'No samples yet. Run earvin monitor ' + host
+    return no
+  {sites,ok} = history dir,[{host}],Date.now()
+  row = sites[0]
+  say 'Last sample · ' + row.at
+  if row.state is 'stale'
+    say 'STALE · Run earvin monitor ' + host + ' for a fresh check.'
+  if row.since
+    say "OPEN at last check · #{row.issues.join(', ')}"
+    say "First observed #{row.since} · consecutive failures #{row.checks}"
+  otherwise
+    say 'No open incident at the last check.'
+  unless row.events.length
+    say 'No incident transitions recorded.'
+  forEvery event in row.events
+    say event.at + '  ' + event.kind.toUpperCase().padEnd(10) + describe(event)
+  ok
+
+# Hold the writer lock across each full scan. Only fixed symptoms reach
+# SQLite. SSH output, addresses, credentials and response bodies stay out.
+observe = (action,host,target,io,readHealth) ->
+  {home,say} = io
+  dir = location home,target.id,action is 'incidents'
+  return timeline host,dir,say if action is 'incidents'
+  watching = action is 'watch'
+  pause = io.pause or timers.setTimeout
+  say 'Watching from this computer · 60 seconds between checks · Ctrl+C stops' if watching
+  scan = ->
+    site = {host}
+    ok = waitForIt readHealth host,target,io,site
+    {mode:'full',ok,healthy:Number(ok),sites:[site]}
+  loop
+    attempt
+      result = waitForIt monitor dir,[{host}],Date.now(),scan,no
+    onFail issue
+      panic issue unless issue.errcode is 5
+      panic make Error 'Journal busy. Let the current check finish before starting another.'
+    event = result.changes[0]?.event
+    if event
+      say result.at + '  ' + event.kind.toUpperCase() + ' · ' + describe(event)
+    otherwise
+      state = if result.ok then 'CLEAR' otherwise 'STILL OPEN'
+      say result.at + '  ' + state + ' · sample saved'
+    say 'View history · earvin incidents ' + host
+    break unless watching and waitForIt pause 60000,yes
+  result.ok
+
+share {observe}

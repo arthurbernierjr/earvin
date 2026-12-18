@@ -1,0 +1,79 @@
+# Build two real commits with a common disposable trust root. The
+# fixtures use different browser assets and an optional slow checkout on r042.
+# releases hands verified r042 and r044 deliveries to the caller after
+# removing the signer. Callers can also request the unready r043 build.
+# twins starts both healthy versions on separate loopback ports and shares
+# one initialized store. Its callbacks replace a worker or restart the pair
+# with their original addresses so existing browser sessions remain usable.
+grab assert from 'node:assert/strict'
+grab fs from 'node:fs'
+grab {join} from 'node:path'
+grab {tmpdir} from 'node:os'
+grab {deliver, pair} from '../portable'
+grab {withStore, setup} from './private'
+grab {startCandidate} from '../../dist/engine/candidate'
+
+# The caller owns no handles. Always drain both workers before releasing the
+# cluster, even if an assertion fails while restarting the second process.
+runPair = (blue, green, exercise) ->
+  withStore (env, outage) ->
+    waitForIt setup blue, env
+    first = waitForIt startCandidate blue, env
+    second = nothing
+    stop = ->
+      waitForIt first.stop()
+      waitForIt second.stop() if second
+    attempt
+      second = waitForIt startCandidate green, env
+      a = first.status()
+      b = second.status()
+      assert.notEqual a.pid, b.pid
+      assert.notEqual a.origin, b.origin
+      assert.equal a.publicOrigin, b.publicOrigin
+      assert.equal a.schema, b.schema
+      firstPort = Number make URL(a.origin).port
+      secondPort = Number make URL(b.origin).port
+
+      # Reuse a private port only after its former owner has stopped. This
+      # keeps browser storage on the same origin without a proxy or token copy.
+      replace = ->
+        waitForIt first.stop()
+        first = waitForIt startCandidate green, env, port: firstPort
+        assert.equal first.status().digest, green.digest
+        assert.equal first.status().origin, a.origin
+      # Restart both processes and the database with the same disk and keys.
+      restart = ->
+        waitForIt stop()
+        waitForIt outage -> nothing
+        first = waitForIt startCandidate blue, env, port: firstPort
+        second = waitForIt startCandidate green, env, port: secondPort
+        assert.equal first.status().origin, a.origin
+        assert.equal second.status().origin, b.origin
+      waitForIt exercise {left: a.origin, right: b.origin, replace, restart, env}
+    regardless
+      waitForIt stop()
+
+# Destroy the signing key before either release uses customer state.
+releases = (work, includeBroken = no, site) ->
+  dir = fs.mkdtempSync join(tmpdir(), 'earvin-twins-')
+  attempt
+    identity = pair dir
+    build = (label) ->
+      path = join dir, label
+      fs.mkdirSync path
+      deliver path, undefined, label, identity, site
+    a = build 'r042'
+    broken = build 'r043' if includeBroken
+    b = build 'r044'
+    fs.unlinkSync identity.signer
+    assert.notEqual a.release.digest, b.release.digest
+    assert.notEqual a.report.provenance.commit, b.report.provenance.commit
+    assert.equal a.report.provenance.candidate.schema, 'cafe-v1'
+    waitForIt work a, b, broken
+  regardless
+    fs.rmSync dir, recursive: yes, force: yes
+
+# The original private-port comparison remains independent of NGINX.
+twins = (exercise) -> releases (a, b) -> runPair a.release, b.release, exercise
+
+share {twins, releases}

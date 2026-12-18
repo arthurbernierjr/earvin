@@ -1,0 +1,240 @@
+# Hold a real checkout through an NGINX reload and resume an old browser
+# after its original Wardell worker is gone. No real operator data is used.
+# Start on r042, reject r043 privately and promote r044 while r042 drains.
+# Delay one script fetch to prove the old asset bytes remain available.
+# Remove both incoming archives before rollback, then restart from retained
+# bytes. Four observed activations supply the receipt and timeline, while
+# customer checks distinguish code rollback from changes to the database.
+grab {chromium} from 'playwright'
+grab {join} from 'node:path'
+grab fs from 'node:fs'
+grab assert from 'node:assert/strict'
+grab {traffic} from '../../dist/engine/traffic'
+grab {awaitChange} from '../../dist/engine/nginx'
+grab {choosePort} from './runtime'
+grab {withStore, setup} from './private'
+grab {releases} from './twins'
+grab {journey, request} from './contract'
+grab {priceChange} from './rollback'
+grab {renderReceipt} from './receipt'
+grab {browsers} from './browser'
+
+# Independently unpacked bytes are the expected values. Verify the precise
+# paths printed by the original HTML, not a request to the current app.
+capture = (origin, build) ->
+  html = waitForIt (waitForIt fetch origin).text()
+  folder = JSON.parse fs.readFileSync join(build.destination, '.wardell/current.json')
+  paths = []
+  forEvery [name, attr, type] in [['client.js', 'src', /javascript/], ['client.css', 'href', /text\/css/]]
+    path = "/_earvin/#{build.release.digest}/#{name}"
+    assert.ok html.includes "#{attr}=\"#{path}\""
+    bytes = fs.readFileSync join(build.destination, '.wardell', folder, 'public', name)
+    paths.push {path, bytes, type}
+  paths
+
+verify = (origin, paths) ->
+  forEvery {path, bytes, type} in paths
+    reply = waitForIt fetch origin + path
+    assert.equal reply.status, 200
+    assert.match reply.headers.get('cache-control'), /immutable/
+    assert.match reply.headers.get('content-type'), type
+    assert.deepEqual Buffer.from(waitForIt reply.arrayBuffer()), bytes
+
+# Block the script at the browser before an upstream request is made.
+# Only resume when NGINX has drained the original worker completely.
+delayed = (browser, origin, script) ->
+  page = waitForIt browser.newPage()
+  page.setDefaultTimeout 15000
+  held = no
+  resume = Promise.withResolvers()
+  waitForIt page.route origin + script, (route) ->
+    held = yes
+    waitForIt resume.promise
+    route.continue()
+  waitForIt page.goto origin, waitUntil: 'commit'
+  waitForIt awaitChange (-> held), 10000
+  waitForIt page.waitForSelector '[data-build="r042"]'
+  hydrate = ->
+    resume.resolve()
+    waitForIt page.waitForLoadState 'load'
+    waitForIt page.click '[data-auth-toggle]'
+    waitForIt page.waitForSelector 'input[name=confirm]'
+    assert.equal waitForIt page.locator('h1').getAttribute('data-build'), 'r042'
+    waitForIt page.close()
+  hydrate
+
+# Confirm that the old app really holds the checkout before sending SIGHUP.
+# Probe continuously until r044 answers, including while the first POST waits.
+cross = (session, a, b, user) ->
+  {origin} = session
+  call = request origin
+  cart = '/api/orders/cart'
+  token = user.token
+  headers = Authorization: "Bearer #{token}"
+  first = waitForIt call 'GET', cart, 200, token
+  started = performance.now()
+  checkout = fetch origin + cart + '/checkout', method: 'POST', headers: Object.assign({}, headers, {'x-hold-for-test': 'yes'})
+  completed = no
+  checkout.then (-> completed = yes), (-> completed = yes)
+  held = ->
+    response = waitForIt fetch origin + cart, {headers}
+    waitForIt response.json()
+    response.headers.get('x-holding') is 'true'
+  waitForIt awaitChange held, 1500
+  changing = session.promote b.release.digest
+  checks = 0
+  green = ->
+    response = waitForIt fetch origin + '/api/items', {headers}
+    assert.equal response.status, 200
+    assert.equal (waitForIt response.json()).length, 22
+    version = response.headers.get 'x-cafe-build'
+    assert.ok version in ['r042', 'r044']
+    checks += 1
+    version is 'r044'
+  waitForIt awaitChange green, 3000
+  switched = performance.now() - started
+  # A real menu request may reach r044 before the supervisor's independent
+  # readiness poll. Require both observations while the old checkout is open.
+  draining = ->
+    snapshot = waitForIt session.status()
+    snapshot.state is 'draining' and snapshot.observed is b.release.digest
+  waitForIt awaitChange draining, 1500
+  assert.equal completed, no
+  result = waitForIt checkout
+  elapsed = performance.now() - started
+  assert.equal result.status, 200
+  assert.equal result.headers.get('x-earvin-release'), a.release.digest
+  receipt = waitForIt result.json()
+  assert.equal receipt._id, first._id
+  assert.equal receipt.orderTotal, first.orderTotal
+  assert.ok elapsed - switched > 5000
+  assert.equal (waitForIt changing).observed, b.release.digest
+  saved = waitForIt call 'GET', '/api/orders/history', 200, token
+  assert.equal saved.filter((item) -> item._id is receipt._id).length, 1
+  present "PASS #{checks} live reads · r044 at #{Math.round switched} ms · r042 checkout finished once at #{Math.round elapsed} ms"
+
+# Run the full API contract on both sides of the switch and leave all three
+# responsive order pages open across it, including one delayed guest script.
+exercise = (a, b, broken) ->
+  withStore (env, outage) ->
+    waitForIt setup a.release, env
+    store = join a.destination, '..', 'store'
+    port = Number waitForIt choosePort()
+    open = -> traffic port, a.release.publicKey, env, undefined, {store}
+    session = open()
+    {origin} = session
+    browser = waitForIt chromium.launch()
+    attempt
+      # Use the actual observations as the source for an offline release receipt.
+      snapshots = []
+      record = (build, action) ->
+        report = waitForIt session.diagnose()
+        assert.equal report.health, 'healthy'
+        assert.equal report.serving, build.release.digest
+        assert.equal report.expected.revision, build.report.provenance.commit
+        assert.equal report.history.activations[0].action, action
+        assert.equal report.history.activations[0].digest, report.serving
+        assert.equal report.history.transitions[0].generation, report.generation
+        assert.equal report.history.transitions[0].phase, 'active'
+        forEvery value in Object.values env
+          assert.ok not JSON.stringify(report).includes value
+        snapshots.push report
+      waitForIt session.stage a.release
+      waitForIt session.promote a.release.digest
+      waitForIt record a, 'promote'
+      previous = waitForIt capture origin, a
+      user = waitForIt journey origin, 'wardell'
+      resume = waitForIt delayed browser, origin, previous[0].path
+      # Reject a signed full build during an open browser order. Observe
+      # the real proxy while qualification waits for the r043 deadline.
+      switchNow = ->
+        refused = assert.rejects session.stage(broken.release), /readiness.*deadline/
+        forEvery pass in [1..3]
+          assert.equal (waitForIt session.status()).observed, a.release.digest
+        waitForIt refused
+        assert.equal (waitForIt session.status()).observed, a.release.digest
+        assert.deepEqual _.pluck(session.releases().retained, 'digest'), [a.release.digest]
+        rejected = waitForIt session.diagnose()
+        assert.equal rejected.serving, a.release.digest
+        transition = rejected.history.transitions[0]
+        assert.equal transition.digest, broken.release.digest
+        assert.equal session.trace(transition.request).phase, 'rejected'
+        present 'PASS r043 expired privately, r042 still serves the cafe'
+        waitForIt session.stage b.release
+        assert.equal (waitForIt session.status()).observed, a.release.digest
+        pending = waitForIt session.diagnose()
+        assert.equal pending.staged.digest, b.release.digest
+        assert.equal pending.serving, a.release.digest
+        waitForIt cross session, a, b, user
+        waitForIt record b, 'promote'
+        latest = waitForIt capture origin, b
+        versions.latest = latest
+        forEvery item, i in previous
+          assert.ok not item.bytes.equals latest[i].bytes
+        waitForIt verify origin, previous
+        waitForIt verify origin, latest
+        waitForIt resume()
+        fresh = waitForIt browser.newPage()
+        waitForIt fresh.goto origin
+        waitForIt fresh.waitForSelector '[data-build="r044"]'
+        waitForIt fresh.click '[data-auth-toggle]'
+        waitForIt fresh.waitForSelector 'input[name=confirm]'
+        waitForIt fresh.close()
+        present 'PASS old HTML hydrated with original bytes and a new tab hydrated r044'
+      confirm = ->
+        assert.equal (waitForIt session.status()).observed, b.release.digest
+        waitForIt journey origin, 'wardell'
+        present 'PASS all ten API routes on both sides of NGINX reload'
+        # Require retained bytes. Both incoming archive paths disappear.
+        versions.verify = waitForIt priceChange env, origin, user.burger._id, versions.orders
+        fs.unlinkSync a.release.archive
+        fs.unlinkSync b.release.archive
+        review = waitForIt session.plan a.release.digest
+        assert.equal review.fromDigest, b.release.digest
+        assert.equal (waitForIt session.status()).observed, b.release.digest
+        restored = waitForIt session.confirm review.approval
+        assert.equal restored.observed, a.release.digest
+        assert.deepEqual _.pluck(session.releases().events, 'action'), ['promote', 'promote', 'rollback']
+        waitForIt versions.verify 'r042'
+        waitForIt record a, 'rollback'
+        assert.notEqual snapshots[0].generation, snapshots[2].generation
+        waitForIt verify origin, versions.latest
+        waitForIt verify origin, previous
+        present 'PASS r044 → retained r042 with original $13.85 orders and $8 current burger'
+      reboot = ->
+        waitForIt session.stop()
+        waitForIt outage -> nothing
+        session = open()
+        assert.equal (waitForIt session.status()).observed, nothing
+        review = waitForIt session.plan()
+        assert.equal review.digest, a.release.digest
+        waitForIt session.confirm review.approval
+        assert.deepEqual _.pluck(session.releases().events, 'action'), ['promote', 'promote', 'rollback', 'resume']
+        assert.deepEqual _.pluck(session.releases().retained, 'digest'), [a.release.digest, b.release.digest]
+        waitForIt versions.verify 'r042'
+        waitForIt record a, 'resume'
+        assert.notEqual snapshots[2].generation, snapshots[3].generation
+        forEvery report in snapshots
+          trace = session.trace report.history.transitions[0].request
+          assert.equal trace.steps.at(-1).digest, report.serving
+          assert.equal trace.steps.at(-1).generation, report.generation
+          assert.equal trace.phase, 'active'
+        present 'PASS clean console, NGINX, Wardell and PostgreSQL restart from retained bytes'
+      versions = from: a.release.digest, to: b.release.digest, orders: [], reboot: reboot
+      waitForIt browsers origin, confirm, 'nginx', switchNow, versions
+      # Keep the build identities and confirmed transitions, without keys,
+      # credentials, approval tokens, customer data or the original archives.
+      builds = [a, broken, b].map ({report}) ->
+        {digest, contentDigest, provenance} = report
+        {commit, plan} = provenance
+        {digest, contentDigest, commit, plan}
+      waitForIt renderReceipt browser, snapshots
+      present 'PASS release reports · four activations, three r042 generations and one private rejection'
+      {events} = session.releases()
+      evidence = {builds, events, rejected: broken.release.digest, environment: 'local loopback'}
+      fs.writeFileSync join('artifacts', 'nginx', 'timeline.json'), JSON.stringify(evidence, null, 2) + '\n', mode: 384
+    regardless
+      waitForIt browser.close()
+      waitForIt session.stop()
+
+waitForIt releases exercise, yes

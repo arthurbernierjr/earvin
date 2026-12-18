@@ -1,0 +1,106 @@
+# Alternate production configurations in the private HTTPS rehearsal.
+# Use one certificate, database, session and workload throughout each trial.
+# Load the compiled reference engine selected by EARVIN_REFERENCE and
+# serve its separately signed build beside the current worker. Warm both
+# paths before timing. The cafe also measures direct worker reads, while
+# Todo checks both a shared board and six independent viewer sessions.
+grab assert from 'node:assert/strict'
+grab fs from 'node:fs'
+grab {join} from 'node:path'
+grab {tmpdir} from 'node:os'
+grab {startCandidate} from '../dist/engine/candidate'
+grab {choosePort} from '../tests/acceptance/runtime'
+grab {percentile} from './series'
+
+# Each side uses its own signed worker and private listener on the same
+# database. Restart the public edge equally before every sample.
+sample = (name, dir, restart, run, folder, label, port) ->
+  {provenance} = JSON.parse fs.readFileSync join(folder,label + '.json')
+  {origin,routes} = provenance.candidate
+  site = {origin,routes,host:make URL(origin).hostname,port,addresses:['127.0.0.1']}
+  current = fs.readFileSync join(dir,'edge.conf'), 'utf8'
+  pair = current.match(/ssl_certificate (pair-[A-F0-9]+)\/fullchain[.]pem/)[1]
+  {configuration} = require join(process.env.EARVIN_REFERENCE,'dist/engine/edge')
+  previous = configuration site, pair
+  assert.notEqual previous, current
+  # Exercise the fresh reference process before either version is timed.
+  forEvery initial in [previous,current]
+    waitForIt restart initial
+    waitForIt run()
+  waitForIt record name, (version) ->
+    config = if version is 'current' then current otherwise previous
+    waitForIt restart config
+    waitForIt run()
+
+# Rotate the order to balance warmup for direct, HTTPS and per-viewer runs.
+record = (name, action) ->
+  trials = []
+  # Double the balanced sequence for both releases. A single quiet or
+  # busy sample should have less influence on a small apparent change.
+  order = ['previous','current','current','previous','current','previous','previous','current']
+  forEvery version in order.concat(order)
+    result = waitForIt action version
+    trials.push {version,result}
+  keys = if name is 'todos' then ['reads','edits'] otherwise ['reads']
+  medians = {}
+  forEvery version in ['previous','current']
+    medians[version] = {}
+    forEvery key in keys
+      rates = []
+      forEvery trial in trials when trial.version is version
+        rates.push trial.result[key].roundsPerSecond...
+      assert.equal rates.length, 40
+      medians[version][key] = percentile rates, 0.5
+  fs.writeFileSync "artifacts/https/#{name}-paired-phase-16.json", JSON.stringify({medians,trials},nothing,2) + '\n'
+  present name, medians
+
+# Each version sees the same session, records and updates. Stop the
+# reference worker even when one of the assertions interrupts a trial.
+compare = (label, env, work) ->
+  folder = join tmpdir(), 'reference'
+  {digest,provenance} = JSON.parse fs.readFileSync join(folder,label + '.json')
+  publicKey = join folder,'trusted.pem'
+  release = {digest,publicKey,fingerprint:provenance.plan,archive:join(folder,label + '.earvin')}
+  port = Number waitForIt choosePort()
+  engine = require join(process.env.EARVIN_REFERENCE,'dist/engine/traffic')
+  other = engine.traffic port,publicKey,env
+  attempt
+    waitForIt other.stage release
+    assert.equal (waitForIt other.promote digest).observed,digest
+    waitForIt work folder,port,release
+  regardless
+    waitForIt other.stop()
+
+todos = (origin, dir, restart, env) ->
+  compare 'tasks-a',env,(folder,port) ->
+    run = waitForIt require('./todos').workload origin
+    waitForIt sample 'todos', dir, restart, run, folder, 'tasks-a', port
+    distinct = waitForIt require('./todos').separate origin
+    waitForIt sample 'viewers', dir, restart, distinct, folder, 'tasks-a', port
+
+menu = (origin, dir, restart, env, user) ->
+  compare 'r042',env,(folder,port,prior) ->
+    measure = require('./https').workload user.token, user.burger._id
+    run = -> {reads:waitForIt measure origin}
+    waitForIt sample 'menu',dir,restart,run,folder,'r042',port
+    # Bypass both proxies on a second pair of private workers. Both must
+    # authorize the same signed token against the same current menu.
+    bundle = join tmpdir(),'bundle'
+    {digest,provenance} = JSON.parse fs.readFileSync join(bundle,'r042.json')
+    release = {digest,publicKey:join(bundle,'trusted.pem'),fingerprint:provenance.plan,archive:join(bundle,'r042.earvin')}
+    before = require join(process.env.EARVIN_REFERENCE,'dist/engine/candidate')
+    old = waitForIt before.startCandidate prior,env
+    attempt
+      current = waitForIt startCandidate release,env
+      attempt
+        urls = {previous:old.status().origin,current:current.status().origin}
+        check = (version) -> {reads:waitForIt measure urls[version]}
+        waitForIt check 'previous'
+        waitForIt check 'current'
+        waitForIt record 'direct',check
+      regardless
+        waitForIt current.stop()
+    regardless
+      waitForIt old.stop()
+
+share {todos, menu}

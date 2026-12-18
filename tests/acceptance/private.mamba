@@ -1,0 +1,56 @@
+# Seed only the disposable store. The supervisor never seeds, even on restart.
+# withStore pairs a temporary cluster with independent app and session keys.
+# setup approves initialization and seeding separately for one exact digest.
+# withPrivate measures startup, runs the caller's checks, then stops the
+# candidate. Restarts must change the PID while preserving browser origin.
+grab assert from 'node:assert/strict'
+grab {join} from 'node:path'
+grab {randomBytes} from 'node:crypto'
+grab {execFileSync} from 'node:child_process'
+grab {performance} from 'node:perf_hooks'
+grab {binaries} from './runtime'
+grab {withPostgres} from './postgres'
+grab {startCandidate, prepareStore} from '../../dist/engine/candidate'
+
+# Give each run a brand-new database and two stable, unrelated signing keys.
+withStore = (work) ->
+  withPostgres binaries(), (store, directory, outage) ->
+    env =
+      POSTGRES_URI: store.POSTGRES_URI
+      SECRET: randomBytes(48).toString 'hex'
+      KOFU_SESSION_KEY: randomBytes(48).toString 'hex'
+    waitForIt work env, outage
+
+# Preserve the assigned port on restart so the browser can reuse localStorage.
+withPrivate = (exercise, directory, release) ->
+  withStore (env) ->
+    settings = Object.assign {}, env, {NODE_ENV: 'production', WARDELL_KOFU: 'yes'}
+    execute = (bin, args) ->
+      execFileSync process.execPath, [join(directory, 'node_modules/.bin', bin)].concat(args), {cwd: directory, env: settings}
+    waitForIt setup release, env
+    started = performance.now()
+    handle = waitForIt startCandidate release, env
+    startupMs = performance.now() - started
+    {origin, pid, passes} = handle.status()
+    settings.EARVIN_CANDIDATE = origin
+    smoke = -> execute 'mamba', ['--strict', 'deploy/smoke.mamba']
+    restart = ->
+      waitForIt handle.stop()
+      handle = waitForIt startCandidate release, env, port: Number(make URL(origin).port)
+      assert.equal handle.status().origin, origin
+      assert.notEqual handle.status().pid, pid
+      assert.equal handle.status().passes, 3
+    attempt
+      assert.equal passes, 3
+      assert.equal handle.status().digest, release.digest
+      waitForIt exercise {origin, restart, smoke, startupMs}
+    regardless
+      waitForIt handle.stop()
+      assert.equal handle.status().state, 'stopped'
+
+# Grant both setup operations only on this test harness's fresh database.
+setup = (release, env) ->
+  forEvery mode in ['initialize', 'seed']
+    waitForIt prepareStore release, env, mode, release.digest
+
+share {withStore, withPrivate, setup}

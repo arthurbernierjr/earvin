@@ -1,0 +1,657 @@
+# A loopback proxy lets these tests change one readiness header at a precise
+# point during renewal. A new generation before publication must leave the
+# edge.conf inode untouched. A route change during the handshake must undo
+# the reload. A new digest must fail even when the certificate stays current.
+# Holding the SQLite writer separately tests a competing renewal.
+#
+# Controlled DNS answers, temporary certificates and simulated worker exits
+# exercise the other failure paths without a public issuer. Check that a
+# shared sweep continues after a host fails, the dashboard withholds mixed
+# releases and each status scan closes its own pool of HTTPS connections.
+grab {test} from 'node:test'
+grab assert from 'node:assert/strict'
+grab fs from 'node:fs'
+grab http from 'node:http'
+grab https from 'node:https'
+grab tls from 'node:tls'
+grab {DatabaseSync} from 'node:sqlite'
+grab {once, EventEmitter} from 'node:events'
+grab {join} from 'node:path'
+grab {tmpdir} from 'node:os'
+grab {execFileSync,spawnSync} from 'node:child_process'
+grab {operate, issue, serving} from '../dist/engine/domain'
+grab {configuration} from '../dist/engine/edge'
+
+grab {readManifest} from '../dist/engine/manifest'
+routes = readManifest(fs.readFileSync(join(__dirname,'../spec/goat-cafe/earvin.mamba'),'utf8')).routes
+encoded = Buffer.from(JSON.stringify(routes)).toString 'base64url'
+host = 'cafe.earvin.test'
+origin = 'https://' + host
+folder = (t) ->
+  root = fs.mkdtempSync join(tmpdir(), 'domain-')
+  t.after -> fs.rmSync root, recursive: yes, force: yes
+  join root, 'edge'
+
+test 'the installed CLI creates private, repeatable guidance for a dual-stack domain', (t) ->
+  dir = folder t
+  cli = join __dirname, '../dist/cli/earvin.js'
+  result = JSON.parse execFileSync process.execPath, [cli,'domain','init',dir,origin,'8080','2001:0db8::1','192.0.2.1']
+  assert.deepEqual result.AAAA, ['2001:db8::1']
+  assert.deepEqual result.A, ['192.0.2.1']
+  assert.equal result.TXT.name, '_earvin.' + host
+  assert.match result.TXT.value, /^earvin=[a-f0-9]{48}$/
+  assert.deepEqual waitForIt operate(['records',dir]), result
+  assert.match fs.readFileSync(join(dir,'edge.conf'),'utf8'), /listen \[::\]:80/
+  waitForIt assert.rejects operate(['check']), /directory/
+  waitForIt assert.rejects operate(['check',dir,host,'extra']), /Use domain/
+  waitForIt assert.rejects operate(['other',dir]), /Use domain/
+  fs.chmodSync dir, 493
+  waitForIt assert.rejects operate(['check',dir]), /private directory/
+
+test 'untrusted origins and address lists never become NGINX syntax', (t) ->
+  dir = folder t
+  forEvery bad in ['http://foo.test','https://127.0.0.1','https://-bad.test','https://a.example',origin + '/',origin + ':443','https://name@cafe.earvin.test','https://localhost','https://Cafe.test']
+    waitForIt assert.rejects operate(['init',dir,bad,8080,'127.0.0.1']), /canonical/
+  forEvery ip in ['1.2.3.4;','fe80::1%eth0']
+    waitForIt assert.rejects operate(['init',dir,origin,8080,ip]), /address/
+  forEvery ips in [[],['::1','0::1']]
+    waitForIt assert.rejects operate(['init',dir,origin,8080].concat ips), /unique/
+  assert.equal fs.existsSync(dir), no
+
+# A fresh socket to a real HTTP listener allows oversized and unready
+# responses to be exercised without depending on a public resolver.
+fixture = (t) ->
+  dir = folder t
+  config = {contract: encoded, site: origin, body: '{"ready":true}', status: 200}
+  config.digest = 'a'.repeat 64
+  config.generation = '12345678-1234-4321-b123-123456789012'
+  server = http.createServer (req, res) ->
+    config.beforeReply?()
+    res.setHeader 'X-Earvin-Release', config.digest if config.digest
+    res.setHeader 'X-Earvin-Generation', config.generation if config.generation
+    res.setHeader 'X-Earvin-Routes', config.contract if config.contract
+    res.setHeader 'X-Earvin-Origin', config.site
+    res.writeHead config.status
+    res.end config.body
+  server.listen 0, '127.0.0.1'
+  waitForIt once server, 'listening'
+  t.after -> server.close()
+  port = server.address().port
+  record = waitForIt operate ['init',dir,origin,port,'127.0.0.1']
+  rows = {TXT: [['earvin=',record.TXT.value.slice(7)]], A: record.A}
+  resolver =
+    resolve: (key, kind) ->
+      panic config.error if config.error
+      return rows[kind] if rows[kind]
+      panic Object.assign make Error('empty'), code: 'ENODATA'
+  run = (action, env, now, verify) -> operate [action, dir], env, resolver, now, verify
+  {run, rows, config, dir, port, resolver}
+
+test 'ambiguous DNS, stale ownership or mismatched signed origin block issuance', (t) ->
+  {run, rows, config} = waitForIt fixture t
+  assert.equal (waitForIt run 'check').verified, yes
+  config.contract = nothing
+  waitForIt assert.rejects run('check'), /route contract/
+  config.contract = 'a'.repeat 2801
+  waitForIt assert.rejects run('check'), /route contract/
+  injected = {pages: ['/'], guarded: [], endpoints: ['/api/name;']}
+  config.contract = Buffer.from(JSON.stringify(injected)).toString 'base64url'
+  waitForIt assert.rejects run('renew'), /Invalid application route/
+  config.contract = encoded
+  config.error = make Error 'SERVFAIL'
+  waitForIt assert.rejects run('renew'), /SERVFAIL/
+  config.error = nothing
+  rows.AAAA = ['::1']
+  waitForIt assert.rejects run('renew'), /AAAA/
+  rows.AAAA = []
+  config.site = 'https://someone.test'
+  waitForIt assert.rejects run('renew'), /signed/
+  config.site = origin
+  config.status = 503
+  waitForIt assert.rejects run('renew'), /signed/
+  config.status = 200
+  config.body = '{"ready":false}'
+  waitForIt assert.rejects run('renew'), /signed/
+  config.body = 'a'.repeat 4194305
+  waitForIt assert.rejects run('renew'), /Oversized/
+  rows.TXT = [['other']]
+  waitForIt assert.rejects run('renew'), /ownership/
+
+test 'route checks reject misleading statuses, missing markup, leaked internals and incorrect MIME types', (t) ->
+  {run, port} = waitForIt fixture t
+  digest = 'f'.repeat 64
+  html = "<script src=\"/_earvin/#{digest}/client.js\"></script><link href=\"/_earvin/#{digest}/client.css\">"
+  override = {}
+  web = http.createServer (req, res) ->
+    url = req.url
+    status = 200
+    body = html
+    type = 'text/html'
+    if url.endsWith '.css'
+      type = 'text/css'
+    otherwise if url.startsWith '/_earvin/'
+      type = 'text/javascript'
+    otherwise if url.startsWith '/api/'
+      status = 401
+      type = 'application/json'
+    otherwise unless url in ['/','/orders','/orders/new']
+      status = 404
+    if url is override.path
+      type = override.type orElse type
+      body = override.body orElse body
+      status = override.status orElse status
+    res.writeHead status, {'Content-Type':type}
+    res.end body
+  web.listen 0, '127.0.0.1'
+  waitForIt once web, 'listening'
+  t.after -> web.close()
+  t.mock.method https, 'get', (url, opts, callback) ->
+    assert.equal opts.agent, no
+    http.get url.replace(origin,'http://127.0.0.1:' + web.address().port), opts, callback
+  assert.equal (waitForIt run 'probe').routes, 'verified'
+  override = {path: '/orders/new', body: '<h1>Hello</h1>'}
+  waitForIt assert.rejects run('probe'), /Missing js/
+  override = {path: "/_earvin/#{digest}/client.css", type: 'text/plain'}
+  waitForIt assert.rejects run('probe'), /Unexpected/
+  override = {path: '/.env', status: 200}
+  waitForIt assert.rejects run('probe'), /Unexpected/
+
+test 'CA selection is explicit and private names cannot reach a public ACME server', (t) ->
+  {run, dir} = waitForIt fixture t
+  env = {EARVIN_ACME_EMAIL:'admin@earvin.test', EARVIN_CERTBOT:'/bin/false'}
+  waitForIt assert.rejects run('renew',env), /terms/
+  env.EARVIN_ACCEPT_TERMS = 'yes'
+  waitForIt assert.rejects run('renew',env), /isolated/
+  env.EARVIN_ACME_DIRECTORY = 'https://127.0.0.1:14000/dir'
+  waitForIt assert.rejects run('renew',env), /keep-until-expiring/
+  assert.throws (-> issue dir, 'cafe.domain.org', env), /reserved/
+  thanos env.EARVIN_ACME_DIRECTORY
+  assert.throws (-> issue dir, 'cafe.domain.org', env), /acme-v02/
+  lock = make DatabaseSync join(dir,'renew.sqlite')
+  lock.exec 'BEGIN IMMEDIATE'
+  attempt
+    waitForIt assert.rejects run('renew',env), /locked/
+  regardless
+    lock.close()
+
+test 'the timer checks expiry, validates the chain, rolls back a failed handoff and reuses a healthy pair', (t) ->
+  {run, dir, port, config} = waitForIt fixture t
+  site = {host, origin, port, addresses:['127.0.0.1']}
+  prior = configuration site
+  current = join dir, 'edge.conf'
+  live = join dir, 'acme/live', host
+  fs.mkdirSync live, recursive: yes
+  cert = join live, 'fullchain.pem'
+  key = join live, 'privkey.pem'
+  execFileSync 'openssl', ['req','-x509','-newkey','rsa:2048','-nodes','-days','90','-subj','/CN=' + host,'-addext','subjectAltName=DNS:' + host,'-keyout',key,'-out',cert], stdio: 'ignore'
+  env = {EARVIN_NGINX:'/bin/true', EARVIN_CERTBOT:'/bin/false', EARVIN_ACME_EMAIL:'admin@earvin.test', EARVIN_ACCEPT_TERMS:'yes', EARVIN_ACME_DIRECTORY:'https://127.0.0.1:14000/dir'}
+  waitForIt assert.rejects run('renew',env), /verify/
+  old = process.env.SSL_CERT_FILE
+  process.env.SSL_CERT_FILE = cert
+  t.after ->
+    if old then process.env.SSL_CERT_FILE = old otherwise thanos process.env.SSL_CERT_FILE
+  reject = -> panic make Error 'old fingerprint'
+  waitForIt assert.rejects run('renew',env,Date.now(),reject), /old fingerprint/
+  assert.equal fs.readFileSync(current,'utf8'), prior
+  # The timer also supports distribution binaries resolved through PATH.
+  oldPath = process.env.PATH
+  fs.symlinkSync '/bin/true', join(dir,'nginx')
+  fs.symlinkSync '/bin/false', join(dir,'certbot')
+  process.env.PATH = dir + ':' + oldPath
+  t.after -> process.env.PATH = oldPath
+  thanos env.EARVIN_NGINX
+  thanos env.EARVIN_CERTBOT
+  accept = -> yes
+  # A concurrent switch to the same archive can only be seen by generation.
+  # At the pre-publish check it must leave the live config file untouched.
+  before = fs.statSync current
+  calls = 0
+  config.beforeReply = ->
+    calls += 1
+    config.generation = '22345678-1234-4321-b123-123456789012' if calls is 2
+  waitForIt assert.rejects run('renew',env,Date.now(),accept),/release changed/
+  assert.equal calls,2
+  assert.equal fs.statSync(current).ino,before.ino
+  thanos config.beforeReply
+  # A new contract during a successful handshake must undo the reload.
+  changeRoutes = ->
+    config.contract = Buffer.from(JSON.stringify({pages:['/'],guarded:[],endpoints:[]})).toString 'base64url'
+    yes
+  waitForIt assert.rejects run('renew',env,Date.now(),changeRoutes),/release changed/
+  assert.equal fs.readFileSync(current,'utf8'),prior
+  config.contract = encoded
+  fresh = waitForIt run 'renew',env,Date.now(),accept
+  # Check even when an unchanged leaf lets us skip the reload entirely.
+  changeDigest = ->
+    config.digest = 'b'.repeat 64
+    yes
+  waitForIt assert.rejects run('renew',env,Date.now(),changeDigest),/release changed/
+  assert.equal fresh.state, 'activated'
+  assert.equal (waitForIt run 'renew',env,Date.now(),accept).state, 'current'
+  waitForIt assert.rejects run('renew',env,Date.parse(fresh.expires) - 60000,accept), /force-renewal/
+  assert.equal (waitForIt run 'renew',env,Date.now(),accept).state, 'current'
+  assert.match fs.readFileSync(current,'utf8'), /ssl_certificate pair-/
+  # Reuse the leaf with a changed contract. Map the test server's own
+  # socket onto the edge address in the private /proc snapshot. Its real
+  # listener stays open until the test releases the simulated worker.
+  fs.writeFileSync join(dir,'edge.pid'), String process.pid
+  changed = {pages: ['/'], guarded: [], endpoints: ['/api/board']}
+  config.contract = Buffer.from(JSON.stringify(changed)).toString 'base64url'
+  {listener} = require '../dist/engine/nginx'
+  handle = "/proc/#{process.pid}/fd/" + listener(process.pid, port).fd
+  read = fs.readFileSync
+  address = '0100007F:' + port.toString(16).toUpperCase().padStart(4,'0')
+  scans = 0
+  # Split the actual listener's address across two reads. A connected
+  # socket with the same endpoint in the prior row cannot stand in for it.
+  row = read('/proc/net/tcp','utf8').split('\n').find (line) ->
+    fields = line.trim().split /\s+/
+    fields[1] is address and fields[3] is '0A'
+  entry = row.replace(address,'00000000:01BB').trim()
+  prior = entry.replace(' 0A ', ' 01 ') + '\n'
+  snapshot = join dir,'tcp-snapshot'
+  fs.writeFileSync snapshot, prior.padEnd(4090 - entry.indexOf('00000000:01BB')) + entry + '\n'
+  openFile = fs.openSync
+  tcp = t.mock.method fs, 'openSync', (name, args...) ->
+    if name is '/proc/net/tcp'
+      scans += 1
+      name = if scans is 1 then '/dev/null' otherwise snapshot
+    openFile name, args...
+  inspect = t.mock.method fs, 'readFileSync', (name, args...) ->
+    if name is "/proc/#{process.pid}/task/#{process.pid}/children"
+      return String process.pid
+    read name, args...
+  stat = fs.statSync
+  polls = 0
+  fault = 'EIO'
+  # The inherited descriptor disappears after one post-reload poll.
+  sockets = t.mock.method fs, 'statSync', (name, args...) ->
+    value = stat name, args...
+    if name is handle
+      polls += 1
+      if polls is 2
+        panic Object.assign make Error('stat failed'),code:fault
+      return missing if polls > 3
+    value
+  verifyRefresh = ->
+    assert.ok polls >= 4
+    yes
+  # A permanent error restores the prior configuration. A disappearing
+  # worker on the next attempt must be rechecked before the handshake.
+  lastGood = fs.readFileSync current,'utf8'
+  waitForIt assert.rejects run('renew',env,Date.now(),verifyRefresh),/stat failed/
+  assert.equal fs.readFileSync(current,'utf8'),lastGood
+  assert.ok scans >= 2
+  polls = 0
+  fault = 'ESRCH'
+  assert.equal (waitForIt run 'renew',env,Date.now(),verifyRefresh).state, 'activated'
+  sockets.mock.restore()
+  tcp.mock.restore()
+  inspect.mock.restore()
+  # Redirect only the test socket to a high port with the fixture CA.
+  server = tls.createServer {cert: fs.readFileSync(cert), key: fs.readFileSync(key)}
+  server.listen 0, '127.0.0.1'
+  waitForIt once server, 'listening'
+  connect = tls.connect
+  t.mock.method tls, 'connect', (opts) ->
+    assert.equal opts.rejectUnauthorized, yes
+    assert.equal opts.port, 443
+    connect Object.assign({},opts,{port: server.address().port, ca: fs.readFileSync(cert)})
+  attempt
+    assert.ok waitForIt serving site, fresh.fingerprint
+    assert.equal waitForIt serving({host:'other.test'}, fresh.fingerprint), no
+  regardless
+    server.close()
+
+# Promotion and renewal both inspect the old worker. A transient error
+# must block the switch, and permanent denial must reach the deadline.
+test 'Retiring workers stay pending while Linux refuses descriptor access', (t) ->
+  {accepting,awaitChange} = require '../dist/engine/nginx'
+  socket = {fd:3,inode:100}
+  code = 'EACCES'
+  lookup = t.mock.method fs,'statSync', ->
+    panic Object.assign make Error('Worker exiting'),{code}
+  confirmed = -> not accepting '412',socket
+  waitForIt assert.rejects awaitChange(confirmed,0), /confirm the NGINX transition/
+  forEvery code in ['EACCES','ENOENT','ESRCH']
+    assert.equal confirmed(),no
+  lookup.mock.restore()
+  t.mock.method fs,'statSync', -> missing
+  assert.equal confirmed(),yes
+
+# A malformed inventory must leave no partially initialized edge. Only
+# literal host, address and port information belongs in this file.
+test 'shared edges reject duplicate bindings and ambiguous owner input before writing', (t) ->
+  dir = folder t
+  file = dir + '.json'
+  cafe = {origin,port:8080,addresses:['127.0.0.1']}
+  todo = {origin:'https://todos.earvin.test',port:8081,addresses:['127.0.0.1']}
+  init = (entries) ->
+    fs.writeFileSync file, JSON.stringify entries
+    operate ['init-many',dir,file]
+  waitForIt assert.rejects init([cafe]), /2 to 16/
+  waitForIt assert.rejects init(Array(17).fill cafe), /2 to 16/
+  waitForIt assert.rejects init([cafe,nothing]), /address list/
+  waitForIt assert.rejects init([cafe,Object.assign({},todo,{port:8080})]), /distinct/
+  waitForIt assert.rejects init([cafe,Object.assign({},todo,{origin})]), /distinct/
+  waitForIt assert.rejects init([cafe,Object.assign({},todo,{folder:'other'})]), /only origin/
+  waitForIt assert.rejects init([cafe,Object.assign({},todo,{port:80})]), /unprivileged/
+  fs.writeFileSync file, '{'
+  waitForIt assert.rejects operate(['init-many',dir,file]), /inventory/
+  fs.writeFileSync file, 'x'.repeat(65537)
+  waitForIt assert.rejects operate(['init-many',dir,file]), /64 KiB/
+  assert.equal fs.existsSync(dir), no
+  result = waitForIt init [cafe,todo]
+  assert.notEqual result[0].TXT.value, result[1].TXT.value
+  assert.deepEqual waitForIt operate(['records',dir,host]), result[0]
+  waitForIt assert.rejects operate(['records',dir,'unknown.earvin.test']), /Unknown hostname/
+  waitForIt assert.rejects init([cafe,todo]), /EEXIST/
+  single = dir + '-solo'
+  waitForIt operate ['init',single,origin,8080,'127.0.0.1']
+  waitForIt assert.rejects operate(['renew',single,host]), /Single-site/
+
+# Isolate the first failed DNS lookup. The second site must still see
+# its own signed origin and route contract. Keep raw DNS errors private.
+test 'a shared sweep reports partial failure and still verifies a healthy peer', (t) ->
+  {dir, port} = waitForIt fixture t
+  root = dir + '-many'
+  file = dir + '.json'
+  other = {origin:'https://other.earvin.test',port:port - 1,addresses:['127.0.0.1']}
+  fs.writeFileSync file, JSON.stringify [other,{origin,port,addresses:['127.0.0.1']}]
+  records = waitForIt operate ['init-many',root,file]
+  resolver =
+    resolve: (key, kind) ->
+      panic make Error 'private reason' if key.includes 'other'
+      return [[records[1].TXT.value]] if kind is 'TXT'
+      if kind is 'A' then ['127.0.0.1'] otherwise []
+  report = waitForIt operate ['check',root], {}, resolver
+  assert.equal report.ok, no
+  assert.equal report.sites[0].ok, no
+  assert.equal report.sites[1].result.verified, yes
+  assert.equal JSON.stringify(report).includes('private reason'), no
+  assert.equal report.sites[0].step,'DNS proof'
+  assert.ok (waitForIt operate ['records',root]).ok
+  # Issue a local certificate only for the healthy host. The timer must
+  # keep the first virtual host intact even when the other handoff fails.
+  live = join root,'sites',host,'acme/live',host
+  fs.mkdirSync live, recursive: yes
+  cert = join live,'fullchain.pem'
+  execFileSync 'openssl', ['req','-x509','-newkey','rsa:2048','-nodes','-days','90','-subj','/CN=' + host,'-addext','subjectAltName=DNS:' + host,'-keyout',join(live,'privkey.pem'),'-out',cert], stdio:'ignore'
+  prior = process.env.SSL_CERT_FILE
+  process.env.SSL_CERT_FILE = cert
+  t.after ->
+    if prior then process.env.SSL_CERT_FILE = prior otherwise thanos process.env.SSL_CERT_FILE
+  env = {EARVIN_NGINX:'/bin/true'}
+  path = join root,'edge.conf'
+  original = fs.readFileSync path,'utf8'
+  reject = -> panic make Error 'handshake failed'
+  waitForIt assert.rejects operate(['renew',root,host],env,resolver,Date.now(),reject), /handshake/
+  assert.equal fs.readFileSync(path,'utf8'), original
+  failure = waitForIt operate ['renew',root],env,resolver,Date.now(),reject
+  assert.equal failure.sites[1].step,'TLS handshake'
+  assert.doesNotMatch JSON.stringify(failure),/handshake failed/
+  report = waitForIt operate ['renew',root],env,resolver,Date.now(), (-> yes)
+  assert.equal report.ok, no
+  assert.equal report.sites[1].result.state, 'activated'
+  assert.ok fs.readFileSync(path,'utf8').includes 'ssl_certificate sites/cafe.earvin.test/pair-'
+
+# A new certificate and a route-only change both have to preserve the
+# adjacent host byte for byte. Reject missing or duplicated boundaries.
+test 'host sections are replaced exactly once and use separate certificate and challenge paths', (t) ->
+  {shared, refresh} = require '../dist/engine/edge'
+  cafe = {origin,host,port:8080,addresses:['127.0.0.1'],slot:'0',folder:'sites/cafe',routes}
+  todo = {origin:'https://todo.test',host:'todo.test',port:8081,addresses:['127.0.0.1'],slot:'1',folder:'sites/todo',routes}
+  both = shared [cafe,todo]
+  assert.ok both.includes 'server_names_hash_bucket_size 512;'
+  assert.equal configuration({origin,host,port:8080,addresses:['127.0.0.1'],routes},'pair-a').includes('server_names_hash_bucket_size'), no
+  first = refresh both, cafe, 'pair-a'
+  second = refresh first, todo, 'pair-b'
+  assert.ok second.includes 'root sites/todo/web'
+  forEvery [slot, port] in [[0,8080],[1,8081]]
+    assert.ok second.includes "upstream listener#{slot} {\n  server 127.0.0.1:#{port};"
+    assert.ok second.includes "proxy_pass http://listener#{slot}$uri$is_args$args;"
+  assert.equal second.match(/proxy_next_upstream off;/g).length, 2
+  assert.equal second.match(/keepalive_timeout 1s;/g).length, 2
+  assert.ok second.includes 'ssl_certificate sites/cafe/pair-a/fullchain.pem'
+  assert.ok second.includes 'ssl_certificate sites/todo/pair-b/fullchain.pem'
+  assert.equal refresh(second,cafe,'pair-a'), second
+  forEvery broken in ['', first + first, first.replace('# end cafe', '# lost cafe'), first + '\n# end ' + host + '\n']
+    assert.throws (-> refresh broken, cafe, 'pair-c'), /one complete/
+
+
+# The private listener is real. Substitute only the certificate and public
+# replies so we can change the generation in the middle of reading a page.
+test 'owner dashboard checks the current archive, handles drift and never leaks raw errors', (t) ->
+  {render} = require '../dist/engine/dashboard'
+  {dir,config,run,port,resolver} = waitForIt fixture t
+  config.digest = 'a'.repeat 64
+  config.generation = '12345678-1234-4321-b123-123456789012'
+  fingerprint = 'B'.repeat 64
+  edge = join dir,'edge.conf'
+  site = {host,origin,port,routes,addresses:['127.0.0.1']}
+  good = configuration site, 'pair-' + fingerprint
+  fs.writeFileSync edge, good
+  leaf = {fingerprint256:fingerprint,validFrom:'2026-01-01',validTo:'2026-04-01'}
+  broken = no
+  t.mock.method tls,'connect',(options) ->
+    assert.equal options.host,'127.0.0.1'
+    assert.equal options.servername,host
+    panic make Error 'private TLS detail' if broken
+    socket = make EventEmitter()
+    socket.destroy = -> nothing
+    socket.getPeerX509Certificate = -> leaf
+    process.nextTick -> socket.emit 'secureConnect'
+    socket
+  markup = config.digest
+  served = fingerprint
+  brokenPath = nothing
+  agents = []
+  paths = []
+  change = nothing
+  web = http.createServer (req,res) ->
+    path = req.url
+    if change
+      change()
+      change = nothing
+    if path is brokenPath
+      res.writeHead 503
+      res.end 'unavailable'
+    otherwise if path in routes.pages
+      res.writeHead 200, {'content-type':'text/html'}
+      res.end "<script src=\"/_earvin/#{markup}/client.js\"></script><link href=\"/_earvin/#{markup}/client.css\">"
+    otherwise
+      status = if path.startsWith('/_earvin/') then 200 otherwise if path in routes.guarded then 401 otherwise 404
+      type = if path.endsWith('.js') then 'text/javascript' otherwise if path.endsWith('.css') then 'text/css' otherwise 'application/json'
+      res.writeHead status, {'content-type':type}
+      res.end 'private response detail'
+  web.listen 0,'127.0.0.1'
+  waitForIt once web,'listening'
+  t.after -> web.close()
+  t.mock.method https,'get',(url,options,callback) ->
+    assert.equal options.headers.Host, host
+    assert.equal options.servername, host
+    assert.equal options.rejectUnauthorized, yes
+    assert.ok url.startsWith 'https://127.0.0.1/'
+    paths.push make URL(url).pathname
+    agent = options.agent
+    unless agent in agents
+      t.mock.method agent,'destroy'
+    agents.push agent
+    # The HTTP fixture supplies the observed leaf separately from the
+    # initial TLS check so a mid-walk rotation can be tested.
+    settings = Object.assign {},options,{agent:no}
+    http.get url.replace('https://127.0.0.1','http://127.0.0.1:' + web.address().port), settings, (reply) ->
+      reply.socket.getPeerX509Certificate = -> if served then {fingerprint256:served} otherwise missing
+      callback reply
+  read = (day = '2026-01-02') -> run 'status', {}, Date.parse(day)
+  goodReport = waitForIt read()
+  assert.ok goodReport.ok
+  assert.equal goodReport.mode,'full'
+  assert.equal goodReport.sites[0].routes,'verified'
+  assert.equal paths.length,routes.pages.length + routes.guarded.length + 12
+  assert.equal make Set(paths).size,paths.length
+  assert.ok paths.includes(path) forEvery path in routes.pages.concat routes.guarded
+  assert.equal make Set(agents).size,1
+  assert.equal agents[0].keepAlive,yes
+  assert.equal agents[0].maxSockets,1
+  assert.equal agents[0].destroy.mock.callCount(),1
+  quick = -> operate ['status',dir,'--quick'],{},resolver,Date.parse('2026-01-02')
+  paths.length = 0
+  brokenPath = routes.pages[1]
+  sample = waitForIt quick()
+  assert.deepEqual paths,['/']
+  assert.equal sample.ok,yes
+  assert.equal sample.mode,'quick'
+  assert.equal sample.sites[0].routes,'homepage'
+  assert.match render(sample), /Run full status/
+  assert.notEqual agents.at(-1),agents[0]
+  assert.equal agents.at(-1).destroy.mock.callCount(),1
+  assert.equal (waitForIt read()).ok,no
+  assert.equal agents.at(-1).destroy.mock.callCount(),1
+  brokenPath = nothing
+  served = nothing
+  assert.equal (waitForIt quick()).ok,no
+  served = 'C'.repeat 64
+  assert.equal (waitForIt quick()).sites[0].release,nothing
+  assert.equal (waitForIt read()).sites[0].routes,'failed'
+  served = fingerprint
+  waitForIt assert.rejects operate(['status',dir,'--quick','--quick']), /Use --quick/
+  waitForIt assert.rejects operate(['renew',dir,'--quick']), /Use --quick/
+  assert.equal goodReport.sites[0].release.digest, config.digest
+  assert.match render(goodReport), /match the active release/
+  assert.equal fs.readFileSync(edge,'utf8'), good
+  assert.equal fs.existsSync(join(dir,'renew.sqlite')), no
+  due = waitForIt read '2026-03-02'
+  assert.equal due.ok,no
+  assert.match render(due), /renewal window/
+  config.error = make Error 'private DNS detail'
+  lost = waitForIt read()
+  assert.equal lost.healthy,0
+  assert.equal lost.sites[0].release.digest,config.digest
+  assert.match render(lost), /ownership TXT/
+  assert.doesNotMatch render(lost) + JSON.stringify(lost), /private DNS|private response|earvin=|127\.0\.0\.1|<script/
+  config.error = nothing
+  fs.writeFileSync edge, good + '# changed'
+  drift = waitForIt read()
+  assert.equal drift.sites[0].release, nothing
+  assert.match render(drift), /configured routes/
+  fs.writeFileSync edge, good
+  markup = 'f'.repeat 64
+  assert.equal (waitForIt quick()).ok,no
+  mixed = waitForIt read()
+  assert.equal mixed.sites[0].release, nothing
+  assert.match render(mixed), /asset and access/
+  markup = config.digest
+  change = -> config.generation = '22345678-1234-4321-b123-123456789012'
+  unstable = waitForIt read()
+  assert.equal unstable.sites[0].release,nothing
+  assert.match render(unstable), /fresh snapshot/
+  change = -> config.digest = 'f'.repeat 64
+  assert.equal (waitForIt read()).sites[0].application,'unstable'
+  markup = config.digest
+  change = -> config.generation = 'bad'
+  assert.equal (waitForIt read()).sites[0].application,'unstable'
+  assert.match render(waitForIt read()), /signed origin/
+  config.digest = '<script>'
+  broken = yes
+  failed = waitForIt read()
+  assert.match render(failed), /local HTTPS listener/
+  assert.doesNotMatch render(failed), /<script>|private TLS/
+
+# Count actual TLS connections, including the independent leaf observation.
+# Empty responses can release a pooled socket before the next promise turn.
+test 'full and quick scans each use a fresh, bounded TLS connection for the page checks', (t) ->
+  {X509Certificate} = require 'node:crypto'
+  {dir,port,config,run,resolver} = waitForIt fixture t
+  config.digest = 'd'.repeat 64
+  config.generation = '12345678-1234-4321-b123-123456789012'
+  pem = join dir,'test.pem'
+  secret = join dir,'key.pem'
+  execFileSync 'openssl', ['req','-x509','-newkey','rsa:2048','-nodes','-days','90','-subj','/CN=' + host,'-addext','subjectAltName=DNS:' + host,'-keyout',secret,'-out',pem], stdio:'ignore'
+  cert = fs.readFileSync pem
+  leaf = make X509Certificate cert
+  pair = 'pair-' + leaf.fingerprint256.replaceAll(':','')
+  site = {host,origin,port,routes,addresses:['127.0.0.1']}
+  fs.writeFileSync join(dir,'edge.conf'),configuration(site,pair)
+  connections = 0
+  served = []
+  server = https.createServer {cert,key:fs.readFileSync(secret)}, (req,res) ->
+    path = req.url
+    served.push path
+    if path in routes.pages
+      res.writeHead 200, {'content-type':'text/html'}
+      res.end "\"/_earvin/#{config.digest}/client.js\" \"/_earvin/#{config.digest}/client.css\""
+    otherwise
+      code = if path in routes.guarded then 401 otherwise if path.startsWith('/_earvin/') then 200 otherwise 404
+      mime = if path.endsWith('.js') then 'application/javascript' otherwise if path.endsWith('.css') then 'text/css' otherwise 'application/json'
+      res.writeHead code, {'content-type':mime,'content-length':0}
+      res.end()
+  server.on 'connection', -> connections += 1
+  server.listen 0,'127.0.0.1'
+  waitForIt once server,'listening'
+  t.after -> server.close()
+  connect = tls.connect
+  t.mock.method tls,'connect',(opts) ->
+    connect Object.assign({},opts,{port:server.address().port,ca:cert})
+  report = waitForIt run 'status'
+  assert.ok report.ok, JSON.stringify report
+  assert.equal connections,2
+  assert.equal served.length,17
+  brief = waitForIt operate ['status',dir,'--quick'],{},resolver
+  assert.ok brief.ok
+  assert.equal connections,4
+  assert.equal served.length,18
+
+# A local snapshot remains usable on a new edge before its first certificate.
+# Verify the actual command, nonzero status, format and hostname filter.
+test 'status returns a redacted offline snapshot and isolates the selected hostname', (t) ->
+  dir = folder t
+  file = dir + '.json'
+  entries = ({origin:"https://app#{n}.earvin.test",port:10000+n,addresses:['127.0.0.1']} forEvery n in [1..5])
+  fs.writeFileSync file,JSON.stringify entries
+  waitForIt operate ['init-many',dir,file]
+  read = (extra) ->
+    args = ['-r','mambascript/register','-r',join(__dirname,'offline.mamba'),join(__dirname,'../dist/cli/earvin.js'),'domain','status',dir]
+    result = spawnSync process.execPath,args.concat(extra), {encoding:'utf8',timeout:10000}
+    assert.equal result.status,1,result.stderr
+    result.stdout
+  data = JSON.parse read []
+  assert.equal data.healthy,0
+  assert.deepEqual data.sites.map((row) -> row.host), entries.map((entry) -> make URL(entry.origin).host)
+  html = read ['app2.earvin.test','--html']
+  assert.match html,/app2\.earvin\.test/
+  assert.doesNotMatch html,/app1\.earvin\.test|earvin=|<script/
+
+# Compare each site's block independently. One stale route list must not
+# change a sibling's verdict, even when they share the same config file.
+test 'a stale host section leaves a matching sibling confirmed', (t) ->
+  {snapshot} = require '../dist/engine/status'
+  {shared, refresh} = require '../dist/engine/edge'
+  dir = folder t
+  fs.mkdirSync dir
+  site = (n) ->
+    host: "app#{n}.earvin.test"
+    origin: "https://app#{n}.earvin.test"
+    addresses: ['127.0.0.1']
+    port: 9000+n
+    folder: "sites/app#{n}.earvin.test"
+    slot: String n
+    routes: routes
+    pair: 'pair-AB'
+  a = site 0
+  b = site 1
+  initial = shared [a,b]
+  loaded = refresh refresh(initial,a,a.pair),b,b.pair
+  fs.writeFileSync join(dir,'edge.conf'), loaded
+  a.routes = {pages:['/'],guarded:[],endpoints:[]}
+  checks =
+    proof: -> yes
+    ready: -> {'x-earvin-release':'a'.repeat(64),'x-earvin-generation':'12345678-1234-4321-b123-123456789012'}
+    peer: -> {fingerprint256:'AB',validTo:'2027-02-01'}
+    renewalDue: -> no
+    probe: -> {routes:'verified'}
+  report = waitForIt snapshot dir,[a,b],nothing,Date.now(),checks
+  assert.equal report.healthy,1
+  assert.equal report.sites[0].config,'mismatch'
+  assert.equal report.sites[0].release,nothing
+  assert.equal report.sites[1].ok,yes

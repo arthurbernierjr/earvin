@@ -1,0 +1,944 @@
+{
+  "README.md": {
+    "guided-ubuntu-deployment": [
+      [
+        "1",
+        "start",
+        "Run earvin . after reviewing the preview. Move with the arrow keys and press Enter. Choose Review only if you want to stop before connecting."
+      ]
+    ],
+    "start-with-kofu-and-wardell": [
+      [
+        "1",
+        "cafe",
+        "Read the plan from the bottom up. Goat Cafe needs PostgreSQL, runs under PM2 and uses both Wardell and Kofu. Check the branch before connecting."
+      ]
+    ],
+    "what-stays-on-the-server": [
+      [
+        "graph",
+        "host"
+      ]
+    ],
+    "turn-on-ufw-for-a-dedicated-ubuntu-server": [
+      [
+        "p",
+        "ufw"
+      ],
+      [
+        "1",
+        "ufw",
+        "Look for the firewall setting in the preview. If you expected Earvin to leave the firewall alone, stop here and review the recipe."
+      ]
+    ],
+    "what-happens-after-a-restart": [
+      [
+        "p",
+        "boot"
+      ]
+    ],
+    "see-what-changed-and-roll-back": [
+      [
+        "1",
+        "menu",
+        "Select history to see the available builds without changing the site."
+      ],
+      [
+        "graph",
+        "rollback"
+      ],
+      [
+        "end",
+        "rollback",
+        "On the Node test site the spare was r1. Read the target in your own prompt before you type the domain."
+      ],
+      [
+        "end",
+        "history",
+        "After that switch, r1 is LIVE and r3 is PREVIOUS. Here the commit is identical across builds, so use the build number to tell them apart."
+      ],
+      [
+        "end",
+        "after",
+        "Finish with earvin check. A local response tells you the server can reach the app. The HTTPS result tells you whether you can reach it by name."
+      ]
+    ],
+    "choose-a-maintained-recipe": [
+      [
+        "p",
+        "recipes",
+        "Use the recipe name in the first column. Check which commands Earvin expects the project to provide."
+      ]
+    ],
+    "choose-where-data-lives": [
+      [
+        "p",
+        "storage"
+      ],
+      [
+        "1",
+        "sqlite",
+        "For this Wardell service, check the storage choice and the readiness path. The database file needs to survive a new build."
+      ]
+    ],
+    "name-a-custom-recipe": [
+      [
+        "1",
+        "custom",
+        "The custom recipe changes two commands. Find bundle for the build and serve:prod for the running app."
+      ]
+    ],
+    "deploy-a-node-http-service": [
+      [
+        "1",
+        "node",
+        "Compare the last lines with your package.json and server. This app starts with npm run start and answers at /healthz. A private preview should say private."
+      ],
+      [
+        "end",
+        "nodecheck",
+        "Run the first line before deploying. Save the second for after registration on this workstation."
+      ]
+    ],
+    "keep-credentials-off-github": [
+      [
+        "p",
+        "secrets"
+      ],
+      [
+        "1",
+        "secrets",
+        "Run git check-ignore -v secrets.mamba. The line names the rule Git used. If nothing prints, check the ignore rule and make sure the file is untracked."
+      ]
+    ],
+    "deploy-a-static-build": [
+      [
+        "1",
+        "static",
+        "Find the publish directory. After npm run build, dist should contain the index.html you want visitors to see."
+      ]
+    ],
+    "preview-deploy-and-check": [
+      [
+        "end",
+        "login",
+        "On the first connection, enter the login your provider gave you. Include user@ before the address if the account is different from ubuntu."
+      ],
+      [
+        "end",
+        "key",
+        "Enter a local filename here. Leave the private key contents in the file. The dots hide the previous answer."
+      ],
+      [
+        "end",
+        "deploy",
+        "This public Node deployment reached NGINX. Check the domain and commit first, then look for a successful response on the server."
+      ]
+    ],
+    "compatibility-with-pinned-static-manifests": [
+      [
+        "1",
+        "spoon",
+        "This older site publishes from the repository root. The private .test hostname only identifies the site on this server."
+      ]
+    ],
+    "add-guided-hosting-to-a-full-kofu-wardell-release-manifest": [
+      [
+        "1",
+        "full",
+        "Preview the combined manifest. Check that Earvin still recognizes the full application and has selected the intended database."
+      ]
+    ],
+    "give-a-second-site-its-own-address": [
+      [
+        "graph",
+        "shared"
+      ],
+      [
+        "end",
+        "choose",
+        "Choose the saved server by its existing site name. Review the new hostname separately before you confirm."
+      ]
+    ],
+    "when-the-browser-can39t-see-a-site": [
+      [
+        "p",
+        "dns"
+      ],
+      [
+        "end",
+        "pending",
+        "This example uses a deliberately unresolvable hostname. Check where the domain is delegated and which record you edited before waiting for a cache to expire."
+      ]
+    ],
+    "what-stays-on-your-machine": [
+      [
+        "p",
+        "privacy",
+        "Keep the address hidden when sharing a screen. Reveal the A record value only in a private session."
+      ]
+    ],
+    "start-with-a-customer39s-order": [
+      [
+        "p",
+        "orders"
+      ],
+      [
+        "graph",
+        "signed"
+      ]
+    ],
+    "deploy-a-second-application": [
+      [
+        "end",
+        "shared",
+        "In this two-app test, a Todo database outage was isolated from Goat Cafe. Look for the independent rollback check as well as a successful restart."
+      ]
+    ],
+    "try-it-with-goat-cafe": [
+      [
+        "1",
+        "plan",
+        "The last line confirms that the planner stayed on this machine. Your digest changes with your inputs."
+      ]
+    ],
+    "build-the-cafe-twice-and-take-it-with-you": [
+      [
+        "1",
+        "release",
+        "Keep the archive SHA-256 with your release records. Compare it with the digest you get when verifying that same file."
+      ]
+    ],
+    "inspect-your-own-application": [
+      [
+        "p",
+        "proof"
+      ],
+      [
+        "4",
+        "verify",
+        "Goat Cafe verification prints the archive size, file count and digest. Compare the entire digest against your trusted copy."
+      ]
+    ],
+    "set-up-the-database-and-start-a-private-candidate": [
+      [
+        "2",
+        "check",
+        "Here earvin stands for the built CLI. The final --check runs the candidate checks and exits."
+      ]
+    ],
+    "switch-the-cafe-while-customers-are-ordering": [
+      [
+        "1",
+        "traffic",
+        "Start the local traffic console and leave this terminal open. The store holds the release history for this application."
+      ]
+    ],
+    "restore-an-earlier-release": [
+      [
+        "p",
+        "route",
+        "Inside the traffic console, read releases and status before rollback. Replace the bracketed text with the complete archive digest."
+      ]
+    ],
+    "reconnect-after-an-interruption": [
+      [
+        "p",
+        "reconnect"
+      ]
+    ],
+    "deploy-to-a-server-you-own": [
+      [
+        "1",
+        "remote",
+        "For a signed release, pair once and run preflight before transferring the archive. Keep the invitation and profile private."
+      ]
+    ],
+    "see-what-is-running": [
+      [
+        "1",
+        "report",
+        "Read the serving release in the report. Trace the request ID to learn how that particular deployment ended."
+      ]
+    ],
+    "give-the-cafe-an-https-address": [
+      [
+        "p",
+        "names",
+        "For the signed edge, compare the required records with the active DNS zone. Run the check before requesting a certificate."
+      ]
+    ],
+    "share-ports-80-and-443": [
+      [
+        "p",
+        "tenants"
+      ]
+    ],
+    "check-every-site-on-the-edge": [
+      [
+        "p",
+        "probe",
+        "Use the quick check for a first look and the full check for the details of each hostname."
+      ]
+    ],
+    "see-what-changed-while-you-were-away": [
+      [
+        "p",
+        "watch",
+        "Monitor records an observation. History reads the observations that have already been saved."
+      ]
+    ],
+    "recover-after-losing-a-server": [
+      [
+        "p",
+        "backup"
+      ],
+      [
+        "end",
+        "recovery",
+        "These recovery tests go beyond starting a replacement process. They check original sessions and new writes after PostgreSQL restarts."
+      ]
+    ],
+    "run-the-independent-checks": [
+      [
+        "1",
+        "tests",
+        "Read the failed and skipped counts first. This run passed all 132 tests. The percentages describe the instrumented Earvin code."
+      ],
+      [
+        "2",
+        "checks",
+        "An excerpt from the recipe checks. Look for both application startup and a working route through NGINX."
+      ]
+    ],
+    "choose-your-starting-point": [
+      [
+        "end",
+        "intro",
+        "Use this pair of commands for guided hosting in your project folder. The signed-release lab below starts from the Earvin source checkout."
+      ]
+    ],
+    "follow-a-release-through-the-source": [
+      [
+        "end",
+        "drain"
+      ]
+    ],
+    "monitor-a-site-from-your-workstation": [
+      [
+        "p",
+        "monitorMenu",
+        "Select monitor for one saved sample. Watch repeats the check. Incidents opens the last saved results without SSH."
+      ],
+      [
+        "1",
+        "node-monitor",
+        "Read both paths. The local site passed behind NGINX, then this workstation verified DNS and reached the intended site over HTTPS."
+      ],
+      [
+        "end",
+        "static-monitor",
+        "Here NGINX serves the files. Look for Static files ready instead of a PM2 process."
+      ]
+    ],
+    "read-an-incident-timeline": [
+      [
+        "p",
+        "guided"
+      ],
+      [
+        "1",
+        "node-drill",
+        "In this isolated drill, two missing SSH reports opened just one incident. The next successful sample closed it. Read from the bottom up to follow the event."
+      ],
+      [
+        "end",
+        "node-incidents",
+        "The live Node journal stayed separate. This screen means no incident was recorded in its retained samples. It cannot prove continuous uptime."
+      ]
+    ],
+    "your-first-site-on-ubuntu": [
+      [
+        "p",
+        "firstsite"
+      ]
+    ],
+    "2-create-your-local-ssh-key": [
+      [
+        "1",
+        "keypair",
+        "Copy only the public line from the last command. Keep the private half on this computer."
+      ]
+    ],
+    "3-create-the-vm-and-attach-the-public-key": [
+      [
+        "1",
+        "loginvm",
+        "Replace the sample login and address. A quiet sudo check means Earvin can install packages over SSH."
+      ]
+    ],
+    "4-point-dns-at-the-vm": [
+      [
+        "p",
+        "dnsnames"
+      ],
+      [
+        "1",
+        "zone",
+        "Compare the first answer with the assigned nameservers before editing any A records."
+      ]
+    ],
+    "5-decide-whether-github-needs-a-key": [
+      [
+        "1",
+        "privategit",
+        "Follow the link Earvin prints for the repository. The new key lets the VM read that project."
+      ]
+    ],
+    "back-up-a-guided-site": [
+      [
+        "p",
+        "backupMenu",
+        "Select backup to capture this site over SSH. Choose backup-verify to test a local copy without contacting Ubuntu."
+      ],
+      [
+        "1",
+        "kofu-wardell-verify",
+        "A real Kofu + Wardell backup. Compare the short commit with earvin check and confirm the database type."
+      ]
+    ],
+    "restore-a-guided-site": [
+      [
+        "p",
+        "recoverypoint"
+      ],
+      [
+        "1",
+        "restoreMenu",
+        "Start with Local folder for practice. Fresh Ubuntu can put the restored site into service."
+      ]
+    ],
+    "stage-a-version-before-launch": [
+      [
+        "p",
+        "releaseflow"
+      ],
+      [
+        "1",
+        "stageMenu",
+        "Choose stage on a registered project. Select releases whenever you need to see which version has traffic."
+      ]
+    ],
+    "keep-uploads-with-their-database": [
+      [
+        "p",
+        "datapoint"
+      ]
+    ]
+  },
+  "docs/linode.md": {
+    "know-which-terminal-you-are-in": [
+      [
+        "end",
+        "trust"
+      ]
+    ],
+    "1-match-the-machines": [
+      [
+        "1",
+        "requirements",
+        "One workstation’s versions. Compare the architecture and C library with the destination before packing Node."
+      ]
+    ],
+    "2-build-the-kit-and-prepare-a-clean-cafe": [
+      [
+        "3",
+        "clean",
+        "The final command should print nothing. If it lists files, inspect them before asking Earvin to sign a build."
+      ]
+    ],
+    "3-sign-one-release": [
+      [
+        "2",
+        "verify",
+        "Verification from a local Goat Cafe rehearsal. Your paths and SHA-256 will differ. Compare the digest with the one you just signed."
+      ]
+    ],
+    "4-prepare-the-empty-vm": [
+      [
+        "1",
+        "vm",
+        "Compare the checksum list with the value from your workstation before checking its contents. Inspect the listening ports before installing services."
+      ]
+    ],
+    "5-separate-the-accounts-and-set-the-keys": [
+      [
+        "3",
+        "permissions",
+        "Inspect the two files without printing their contents. Each should show mode 600 and owner root."
+      ]
+    ],
+    "6-prove-the-app-works-before-starting-the-services": [
+      [
+        "1",
+        "bootstrap",
+        "On an empty database, initialize the tables and seed the menu once. Wait for the private candidate check to pass before starting services."
+      ]
+    ],
+    "7-pair-your-workstation": [
+      [
+        "1",
+        "tunnel",
+        "Keep terminal B open. A working tunnel can be quiet. Use the original terminal for the next command."
+      ]
+    ],
+    "8-make-the-first-release-serve-privately": [
+      [
+        "1",
+        "stage",
+        "Match cafe-001 across the first two commands. Inspect the candidate origin in the report before approving anything."
+      ],
+      [
+        "2",
+        "confirm",
+        "After comparing the full digest, use the same request ID for approval. Read the serving digest in the report before testing HTTP."
+      ]
+    ],
+    "9-give-customers-a-public-address": [
+      [
+        "2",
+        "edge",
+        "Run one line at a time. Stop if the DNS check fails. An active edge still needs a certificate and a public probe."
+      ]
+    ],
+    "10-rehearse-your-first-recovery": [
+      [
+        "4",
+        "return",
+        "The first digest is your rollback target. Inspect the returned plan before the separate confirmation step."
+      ]
+    ],
+    "reopen-the-workstation-after-pairing": [
+      [
+        "1",
+        "status",
+        "Once the tunnel and profile are ready, inspect the current state. Use the original request ID when tracing another release."
+      ]
+    ],
+    "if-you-lose-access": [
+      [
+        "end",
+        "reconnect"
+      ]
+    ]
+  },
+  "docs/architecture.md": {
+    "1-three-identifiers-answer-three-questions": [
+      [
+        "p",
+        "proof"
+      ]
+    ],
+    "2-turn-the-commit-into-a-file": [
+      [
+        "end",
+        "release",
+        "The release command prints identifiers for different checks. Save the archive digest separately from the plan."
+      ]
+    ],
+    "3-cross-the-management-boundary": [
+      [
+        "graph",
+        "trust"
+      ]
+    ],
+    "4-read-the-switch-in-code": [
+      [
+        "end",
+        "drain"
+      ]
+    ],
+    "5-follow-one-customer": [
+      [
+        "end",
+        "state"
+      ]
+    ],
+    "6-decide-which-recovery-you-need": [
+      [
+        "end",
+        "reconnect"
+      ]
+    ],
+    "7-find-the-tests": [
+      [
+        "end",
+        "tests",
+        "A coverage summary from the local suite. The browser and database checks run separately."
+      ]
+    ]
+  },
+  "docs/phases-00-01.md": {
+    "*": [
+      [
+        "graph",
+        "signed"
+      ]
+    ],
+    "phase-0-run-the-reference-application": [
+      [
+        "end",
+        "reference",
+        "Prepare the cafe fixture first. With the prerequisites installed, acceptance exercises the application through its browser and API."
+      ]
+    ]
+  },
+  "docs/phase-03.md": {
+    "*": [
+      [
+        "graph",
+        "candidate"
+      ]
+    ],
+    "run-it": [
+      [
+        "end",
+        "check",
+        "Use the variables from the CLI walkthrough. Keep --check for a test that exits after the private probes."
+      ]
+    ]
+  },
+  "docs/phase-04.md": {
+    "*": [
+      [
+        "graph",
+        "state"
+      ]
+    ],
+    "first-boot": [
+      [
+        "end",
+        "initdb",
+        "For a new, empty store only. Use the reviewed archive and plan from the walkthrough. Stop before seeding if initialization fails."
+      ]
+    ]
+  },
+  "docs/phase-05.md": {
+    "*": [
+      [
+        "graph",
+        "drain"
+      ]
+    ],
+    "operate-the-local-console": [
+      [
+        "1",
+        "local",
+        "Once the console says idle, enter the release details in that same terminal. The first command alone does not start a cafe."
+      ]
+    ]
+  },
+  "docs/phase-06.md": {
+    "*": [
+      [
+        "graph",
+        "timeline"
+      ]
+    ],
+    "review-the-change-before-switching": [
+      [
+        "end",
+        "route",
+        "Choose the digest from releases in the running console. Check the current state before asking for a rollback."
+      ]
+    ]
+  },
+  "docs/phase-07.md": {
+    "*": [
+      [
+        "graph",
+        "recovery"
+      ]
+    ],
+    "restart-after-a-hard-stop": [
+      [
+        "1",
+        "traffic",
+        "Restart with the same store and bindings. A new directory would hide the history you need for recovery."
+      ]
+    ]
+  },
+  "docs/phase-08.md": {
+    "*": [
+      [
+        "graph",
+        "trust"
+      ]
+    ],
+    "operator-workflow": [
+      [
+        "1",
+        "remote",
+        "Pair the workstation with the private receiver before staging a release. Preflight lets you catch a mismatch early."
+      ]
+    ]
+  },
+  "docs/phase-09.md": {
+    "*": [
+      [
+        "graph",
+        "cert"
+      ]
+    ],
+    "prepare-a-host-when-you-have-a-real-domain": [
+      [
+        "2",
+        "names",
+        "Use records to redisplay the existing proof. Check the DNS answer before continuing to certificate setup."
+      ]
+    ]
+  },
+  "docs/phase-09-performance.md": {
+    "*": [
+      [
+        "graph",
+        "batch"
+      ]
+    ],
+    "reproduce-the-comparison": [
+      [
+        "end",
+        "precheck",
+        "Do these checks before timing the deployment. A failure here needs investigation before you compare speeds."
+      ]
+    ]
+  },
+  "docs/phase-10.md": {
+    "*": [
+      [
+        "graph",
+        "timeline"
+      ]
+    ],
+    "intro": [
+      [
+        "end",
+        "resume",
+        "Ask what is serving first. Then trace the exact request whose result you missed."
+      ]
+    ],
+    "follow-one-request": [
+      [
+        "1",
+        "report",
+        "Compare the current release in the report with the outcome of cafe-042. A later operation may already have changed the live release."
+      ]
+    ]
+  },
+  "docs/phase-11.md": {
+    "*": [
+      [
+        "graph",
+        "routes"
+      ]
+    ],
+    "move-a-release-into-service": [
+      [
+        "2",
+        "renew",
+        "After the route changes, refresh the edge and check it from the visitor side."
+      ]
+    ]
+  },
+  "docs/phase-12.md": {
+    "*": [
+      [
+        "graph",
+        "tenants"
+      ]
+    ],
+    "prepare-a-shared-edge": [
+      [
+        "3",
+        "records",
+        "Use the shared edge directory to check the records for both sites."
+      ]
+    ]
+  },
+  "docs/phase-15.md": {
+    "*": [
+      [
+        "graph",
+        "backup"
+      ]
+    ],
+    "capture-and-authenticate": [
+      [
+        "2",
+        "restore",
+        "Use the backup checksum and the original release pins. Verify the offsite copy before planning a restore."
+      ]
+    ]
+  },
+  "docs/phase-02.md": {
+    "intro": [
+      [
+        "lead",
+        "proof"
+      ],
+      [
+        "end",
+        "release",
+        "Read the digest from your build. A new commit or different inputs can change it."
+      ]
+    ]
+  },
+  "docs/phase-08-performance.md": {
+    "intro": [
+      [
+        "lead",
+        "signed"
+      ]
+    ],
+    "reading-the-benchmark": [
+      [
+        "end",
+        "bench",
+        "Run the benchmark after the prerequisite checks. Keep the output from both revisions for comparison."
+      ]
+    ]
+  },
+  "docs/phase-11-performance.md": {
+    "intro": [
+      [
+        "lead",
+        "batch"
+      ]
+    ],
+    "reproduce-a-comparison": [
+      [
+        "2",
+        "separate",
+        "Time Todo, HTTPS and the general benchmark separately. Each exercises different work."
+      ]
+    ]
+  },
+  "docs/phase-12-performance.md": {
+    "intro": [
+      [
+        "lead",
+        "tenants"
+      ]
+    ],
+    "reproduce-the-comparison": [
+      [
+        "end",
+        "pair",
+        "Test Todo on its own first. The second run adds the cafe and the shared listener."
+      ]
+    ]
+  },
+  "docs/phase-13-performance.md": {
+    "intro": [
+      [
+        "lead",
+        "monitor"
+      ]
+    ],
+    "how-to-repeat-the-comparison": [
+      [
+        "end",
+        "compare",
+        "Point REFERENCE at the trusted comparison build. The assignment applies only to this shared run."
+      ]
+    ]
+  },
+  "docs/phase-13.md": {
+    "intro": [
+      [
+        "lead",
+        "monitor"
+      ]
+    ],
+    "choose-the-right-check": [
+      [
+        "end",
+        "probe",
+        "Follow a quick status check with a full check when you need to investigate a site."
+      ]
+    ]
+  },
+  "docs/phase-14-performance.md": {
+    "intro": [
+      [
+        "lead",
+        "monitor"
+      ]
+    ],
+    "reproduce-locally": [
+      [
+        "1",
+        "suite",
+        "Check coverage, a fresh install and the full acceptance suite before measuring background monitoring."
+      ]
+    ]
+  },
+  "docs/phase-14.md": {
+    "intro": [
+      [
+        "lead",
+        "monitor"
+      ]
+    ],
+    "start-with-one-observation": [
+      [
+        "end",
+        "watch",
+        "Record a check before asking for history. An empty history cannot tell you whether a site stayed healthy."
+      ]
+    ]
+  },
+  "docs/phase-15-performance.md": {
+    "intro": [
+      [
+        "lead",
+        "backup"
+      ]
+    ],
+    "the-recovery-drill": [
+      [
+        "end",
+        "drill",
+        "First prove the restored applications work. Then time the recovery."
+      ]
+    ]
+  },
+  "docs/phase-15-tuning.md": {
+    "intro": [
+      [
+        "lead",
+        "monitor"
+      ]
+    ],
+    "reproduce-the-checks": [
+      [
+        "end",
+        "measure",
+        "Compare each application alone with the shared workload. A slowdown that appears only in the last run deserves a closer look."
+      ]
+    ]
+  },
+  "docs/README.md": {
+    "intro": [
+      [
+        "lead",
+        "host"
+      ],
+      [
+        "end",
+        "intro",
+        "In a configured project, start with the preview. Run the second line when you want the guided menu."
+      ]
+    ]
+  }
+}

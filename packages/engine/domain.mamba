@@ -1,0 +1,416 @@
+# operate dispatches the edge owner's commands for one host or a shared
+# inventory. Enrollment writes the HTTP challenge configuration. A renewal
+# proves DNS ownership and addresses, reads the ready private proxy's routes
+# and requests a certificate only on first use or inside the renewal window.
+#
+# The SQLite writer lock serializes renewals in this directory. Deployments
+# can still switch the private proxy while Certbot or NGINX runs. Compare
+# digest, generation and routes before replacing edge.conf and again after
+# the TLS handshake. A failed handoff restores the previous file and tries
+# to reload it. Even the unchanged configuration needs a fresh release check.
+# A shared sweep records each failed step and continues with the next host.
+grab fs from 'node:fs'
+grab dns from 'node:dns/promises'
+grab tls from 'node:tls'
+grab {DatabaseSync} from 'node:sqlite'
+grab https from 'node:https'
+grab http from 'node:http'
+grab {once} from 'node:events'
+grab {join, resolve} from 'node:path'
+grab {isIP} from 'node:net'
+grab {randomBytes, X509Certificate} from 'node:crypto'
+grab {execFileSync} from 'node:child_process'
+grab {checkedRoutes} from './routes'
+grab {configuration, shared, refresh} from './edge'
+grab {checkPort, awaitChange, listener, accepting, children} from './nginx'
+
+# Canonicalize IPv6 before comparing unordered DNS sets. Reject scopes
+# because a DNS address cannot name a local interface.
+address = (ip) ->
+  unless isIP(ip) and not ip.includes '%'
+    panic make Error 'Expected an IPv4 or IPv6 address'
+  if isIP(ip) is 6 then make URL("http://[#{ip}]").hostname.slice(1,-1) otherwise ip
+
+# Only bare lower-case HTTPS origins can enter an NGINX directive.
+policy = ({origin, port, addresses, token}) ->
+  host = make URL(origin).hostname
+  label = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/
+  unless origin is 'https://' + host and host.length <= 245 and host.includes('.') and not isIP(host) and host.split('.').every((part) -> label.test part) and not host.endsWith('.example')
+    panic make Error 'Expected a canonical HTTPS hostname without a port or path'
+  checkPort port
+  ips = addresses.map address
+  unless ips.length and make Set(ips).size is ips.length and /^[a-f0-9]{48}$/.test token
+    panic make Error 'Supply unique DNS addresses and an Earvin ownership token'
+  {host, origin, port, addresses: ips.sort(), token}
+
+# Use the same instructions on first setup and when inspecting an enrollment.
+records = (site) ->
+  {host, addresses, token} = site
+  TXT = {name: '_earvin.' + host, value: 'earvin=' + token}
+  A = addresses.filter (ip) -> isIP(ip) is 4
+  AAAA = addresses.filter (ip) -> isIP(ip) is 6
+  {host, TXT, A, AAAA}
+
+initialize = (dir, origin, port, addresses) ->
+  site = policy {origin, port: Number(port), addresses, token: randomBytes(24).toString('hex')}
+  fs.mkdirSync dir, mode: 448
+  fs.mkdirSync join(dir, 'web'), mode: 448
+  fs.writeFileSync join(dir, 'site.json'), JSON.stringify(site), mode: 384
+  fs.writeFileSync join(dir, 'edge.conf'), configuration(site), mode: 384
+  records site
+
+# Validate the entire inventory before creating a directory or contacting
+# DNS. Recompute private paths from validated hostnames on every read.
+group = (entries, initial) ->
+  unless Array.isArray(entries) and 2 <= entries.length <= 16
+    panic make Error 'Supply a JSON array of 2 to 16 sites'
+  hosts = make Set()
+  ports = make Set()
+  entries.map (entry, index) ->
+    unless entry and typeof entry.origin is 'string' and Array.isArray(entry.addresses)
+      panic make Error 'Use an HTTPS origin and an address list per site'
+    if initial
+      unless Object.keys(entry).sort().join(',') is 'addresses,origin,port'
+        panic make Error 'Each site needs only origin, port and addresses'
+      entry.token = randomBytes(24).toString 'hex'
+    site = policy entry
+    if hosts.has(site.host) or ports.has(site.port)
+      panic make Error 'Use a distinct hostname and private port for each site'
+    hosts.add site.host
+    ports.add site.port
+    site.folder = 'sites/' + site.host
+    site.slot = String index
+    site
+
+# A single host and a shared edge have disjoint inventory files. Never
+# overwrite an existing installation or import paths from the inventory.
+initializeMany = (dir, file) ->
+  info = fs.lstatSync file
+  unless info.isFile() and info.size <= 65536
+    panic make Error 'Use a regular sites file up to 64 KiB'
+  entries = readSites file
+  sites = group entries, yes
+  fs.mkdirSync dir, mode: 448
+  forEvery site in sites
+    fs.mkdirSync join(dir,site.folder,'web'), recursive: yes, mode: 448
+  fs.writeFileSync join(dir,'sites.json'), JSON.stringify(entries), mode: 384
+  fs.writeFileSync join(dir,'edge.conf'), shared(sites), mode: 384
+  sites.map records
+
+readSites = (file) ->
+  attempt
+    JSON.parse fs.readFileSync file
+  onFail
+    panic make Error 'Cannot read the sites JSON inventory'
+
+# A missing record family is allowed. A failed lookup cannot prove absence.
+lookup = (resolver, name, kind) ->
+  attempt
+    waitForIt resolver.resolve name, kind
+  onFail error
+    panic error unless error.code is 'ENODATA'
+    []
+
+# Fresh by default, including both readiness observations. Only one local
+# status walk may supply a private agent, never shared with the next walk.
+inspect = (client, url, options = {}, trusted) ->
+  reply = waitForIt make Promise (accept, reject) ->
+    settings = Object.assign {agent: no, signal: AbortSignal.timeout(5000)}, options
+    request = client.get url, settings, (response) ->
+      if trusted and not trusted response.socket
+        response.destroy()
+        reject make Error 'Certificate changed during the check'
+      otherwise
+        accept response
+    request.on 'error', reject
+  chunks = []
+  size = 0
+  reply.on 'data', (chunk) ->
+    size += chunk.length
+    if size > 4194304
+      reply.destroy make Error 'Oversized domain response'
+    otherwise
+      chunks.push chunk
+  waitForIt once reply, 'end'
+  {status: reply.statusCode, headers: reply.headers, body: Buffer.concat(chunks).toString()}
+
+proof = (site, resolver) ->
+  {host, addresses} = site
+  {TXT} = records site
+  chunks = waitForIt lookup resolver, TXT.name, 'TXT'
+  unless chunks.some (row) -> row.join('') is TXT.value
+    panic make Error "Missing ownership TXT at #{TXT.name}"
+  v4 = waitForIt lookup resolver, host, 'A'
+  v6 = waitForIt lookup resolver, host, 'AAAA'
+  actual = v4.concat(v6).map(address).sort()
+  unless actual.join(',') is addresses.join(',')
+    panic make Error "A or AAAA records differ from the approved addresses for #{host}"
+  yes
+
+# Keep the readiness and origin check independent of the DNS proof so
+# an owner can still diagnose local service when a TXT record is lost.
+readiness = (site) ->
+  {origin, port} = site
+  reply = waitForIt inspect http, "http://127.0.0.1:#{port}/_wardell/ready"
+  unless reply.status is 200 and reply.headers['x-earvin-origin'] is origin and JSON.parse(reply.body).ready is yes
+    panic make Error 'The active release must be ready on the same signed HTTPS origin'
+
+  # Only the private proxy sets this header. Revalidate every path at
+  # the account boundary before passing it to an HTTP probe or NGINX.
+  encoded = reply.headers['x-earvin-routes']
+  unless typeof encoded is 'string' and encoded.length <= 2800
+    panic make Error 'Expected the active release route contract'
+  site.routes = checkedRoutes JSON.parse Buffer.from(encoded, 'base64url').toString()
+  reply.headers
+
+# Check what a signed-out visitor can fetch, including asset paths from
+# the real document. Never follow redirects to a different application.
+walk = (site, base, options, digest, quick, fingerprint) ->
+  # A reused socket has already passed this scan's certificate check.
+  # Inspect the leaf on the first response of each connection, including
+  # any replacement after the server closes a keep-alive connection.
+  trusted = nothing
+  if fingerprint
+    lastSocket = nothing
+    trusted = (socket) ->
+      return yes if socket is lastSocket
+      return no unless socket.getPeerX509Certificate()?.fingerprint256 is fingerprint
+      lastSocket = socket
+      yes
+  read = (path, status, type) ->
+    response = waitForIt inspect https, base + path, options, trusted
+    unless response.status is status and type.test(response.headers['content-type'])
+      panic make Error "Unexpected public response at #{path}"
+    response.body
+  forEvery path in site.routes.pages
+    html = waitForIt read path, 200, /^text\/html/
+    forEvery [name, type] in [['js', /javascript/], ['css', /^text\/css/]]
+      asset = html.match make RegExp('"/_earvin/[a-f0-9]{64}/client[.]' + name + '"')
+      panic make Error "Missing #{name} link at #{path}" unless asset
+      if digest and not asset[0].includes "/#{digest}/"
+        panic make Error 'Page references a different release'
+      # The signed list always begins with /. Each subsequent page must
+      # link the same two paths. Validate every link, fetch each path once.
+      unless quick or (digest and path isnt '/')
+        waitForIt read asset[0].slice(1,-1), 200, type
+    return {origin:site.origin, routes:'homepage'} if quick
+  waitForIt read path, 401, /^application\/json/ forEvery path in site.routes.guarded
+  forEvery path in ['/_wardell/ready','/_wardell/live','/.env','/package.json','/app.mamba','/node_modules/','/site.json','/edge.conf','/acme/live/','/client.js']
+    waitForIt read path, 404, /.*/
+  {origin: site.origin, routes: 'verified'}
+
+# Public probes exercise DNS and fresh sockets. A dashboard walk targets
+# one local SNI host. Bound the connection lifetime to this single scan,
+# including failure paths, so later scans cannot reuse a retiring worker.
+probe = (site, digest, quick, fingerprint) ->
+  return walk site, site.origin, {} unless digest
+  agent = make https.Agent {keepAlive:yes, maxSockets:1, maxCachedSessions:0}
+  attempt
+    options = {agent, servername:site.host, headers:{Host:site.host}, rejectUnauthorized:yes, signal:AbortSignal.timeout(10000)}
+    waitForIt walk site, 'https://127.0.0.1', options, digest, quick, fingerprint
+  regardless
+    agent.destroy()
+
+# ACME is delegated to Certbot's webroot client. A .test domain can only
+# use an explicit local issuer. Production never accepts a custom directory.
+issue = (dir, host, env, force) ->
+  unless env.EARVIN_ACCEPT_TERMS is 'yes' and /^[^@\s]+@[^@\s]+$/.test env.EARVIN_ACME_EMAIL
+    panic make Error 'Review the CA terms and configure EARVIN_ACCEPT_TERMS and EARVIN_ACME_EMAIL'
+  server = 'https://acme-v02.api.letsencrypt.org/directory'
+  if host.endsWith '.test'
+    server = env.EARVIN_ACME_DIRECTORY
+    unless /^https:\/\/127[.]0[.]0[.]1:\d+\/dir$/.test server
+      panic make Error 'A test name requires an isolated loopback ACME directory'
+  otherwise if env.EARVIN_ACME_DIRECTORY
+    panic make Error 'Custom ACME directories are reserved for isolated tests'
+  flag = if force then '--force-renewal' otherwise '--keep-until-expiring'
+  args = ['certonly','--non-interactive','--agree-tos','--email',env.EARVIN_ACME_EMAIL,'--server',server,flag,'--cert-name',host,'-d',host,'--webroot','-w',join(dir,'web'),'--config-dir',join(dir,'acme'),'--work-dir',join(dir,'work'),'--logs-dir',join(dir,'logs')]
+  execFileSync env.EARVIN_CERTBOT orElse 'certbot', args, timeout: 180000, stdio: 'pipe'
+
+# Check a new handshake against the OS trust roots, requested hostname
+# and the exact leaf. Disable connection reuse across the worker handoff.
+peer = (site) ->
+  socket = tls.connect port: 443, host: '127.0.0.1', servername: site.host, rejectUnauthorized: yes, signal: AbortSignal.timeout(1500)
+  attempt
+    waitForIt once socket, 'secureConnect'
+    socket.getPeerX509Certificate()
+  regardless
+    socket.destroy()
+
+serving = (site, fingerprint) ->
+  attempt
+    (waitForIt peer site).fingerprint256 is fingerprint
+  onFail
+    no
+
+# Keep immutable pairs so a failed reload or interrupted copy cannot
+# change the files used by the previous configuration on restart.
+activate = (dir, site, live, leaf, env, handshake, confirm) ->
+  pem = join live, 'fullchain.pem'
+  site.step = 'certificate verification'
+  execFileSync 'openssl', ['verify','-purpose','sslserver','-verify_hostname',site.host,'-untrusted',pem,pem], stdio: 'pipe'
+  pair = 'pair-' + leaf.fingerprint256.replaceAll(':','')
+  current = join dir, 'edge.conf'
+  previous = fs.readFileSync current, 'utf8'
+  target = join dir, site.folder orElse ''
+  next = if site.folder then refresh(previous, site, pair) otherwise configuration(site, pair)
+  if next is previous and waitForIt handshake(site, leaf.fingerprint256)
+    waitForIt confirm()
+    return 'current'
+  unless fs.existsSync join(target, pair)
+    stage = fs.mkdtempSync join(target, 'staged-')
+    forEvery name in ['privkey.pem', 'fullchain.pem']
+      fs.writeFileSync join(stage, name), fs.readFileSync(join(live,name)), mode: 384
+    fs.renameSync stage, join(target, pair)
+  run = (args) -> execFileSync (env.EARVIN_NGINX orElse 'nginx'), ['-p',dir + '/'].concat(args), stdio: 'pipe', timeout: 8000
+  pending = join dir, 'pending.conf'
+  fs.writeFileSync pending, next, mode: 384
+  site.step = 'configuration validation'
+  run ['-t','-c','pending.conf']
+  reload = -> run ['-c','edge.conf','-s','reload']
+  # A route-only refresh keeps the same leaf. During reload an old
+  # worker can still accept a new connection and present that same leaf.
+  # Wait for it to close its listener without interrupting in-flight work.
+  retiring = []
+  socket = nothing
+  if previous.includes 'ssl_certificate '
+    # A sibling may just have enabled HTTPS. The kernel socket list
+    # and the master's file descriptors are separate snapshots. Require
+    # a matched pair and a worker before committing the next config.
+    site.step = 'listener discovery'
+    discover = ->
+      attempt
+        master = Number fs.readFileSync join(dir,'edge.pid'),'utf8'
+        socket = listener master,443,'00000000'
+        retiring = children master
+        Boolean retiring[0]
+      onFail
+        no
+    waitForIt awaitChange discover,1500
+  ready = ->
+    return no if retiring.some (pid) -> accepting pid, socket
+    site.step = 'TLS handshake'
+    handshake site, leaf.fingerprint256
+  waitForIt confirm()
+  site.step = 'edge reload'
+  fs.renameSync pending, current
+  attempt
+    reload()
+    waitForIt awaitChange ready, 5000
+    waitForIt confirm()
+  onFail error
+    fs.writeFileSync pending, previous, mode: 384
+    fs.renameSync pending, current
+    reload()
+    panic error
+  'activated'
+
+# Renew at one third of the lifetime remaining, capped at thirty days.
+# Inject the clock for the rehearsal only. TLS verification uses real time.
+renewalDue = (cert, now) ->
+  end = Date.parse cert.validTo
+  end - now <= Math.min(2592000000, (end - Date.parse(cert.validFrom)) / 3)
+
+renew = (dir, site, env, now, handshake) ->
+  # Take the route policy and activation identity from the same response.
+  # Compare with a fresh connection before publishing and after the handshake.
+  # A rollback to the same digest still has a different generation.
+  {identity} = require './status'
+  readRelease = (candidate) ->
+    release = waitForIt identity candidate,{ready:readiness}
+    JSON.stringify [release,candidate.routes]
+  expected = waitForIt readRelease site
+  confirm = ->
+    site.step = 'release recheck'
+    unless expected is waitForIt readRelease Object.assign({},site)
+      panic make Error 'Active release changed during renewal. Check the serving generation and retry renewal'
+  target = join dir, site.folder orElse ''
+  live = join target, 'acme/live', site.host
+  pem = join live, 'fullchain.pem'
+  read = -> make X509Certificate fs.readFileSync pem
+  first = not fs.existsSync pem
+  unless first
+    cert = read()
+    due = renewalDue cert, now
+  site.step = 'certificate issuance'
+  issue target, site.host, env, due if first or due
+  leaf = read()
+  state = waitForIt activate dir, site, live, leaf, env, handshake, confirm
+  {state, host: site.host, expires: leaf.validTo, fingerprint: leaf.fingerprint256}
+
+# All mutable state lives under a private directory provisioned by the
+# operator. The timer and manual invocations share one exclusive writer.
+operate = (args, env = process.env, resolver = dns, now = Date.now(), handshake = serving) ->
+  quick = args[0] is 'status' and args.at(-1) is '--quick'
+  args = args.slice(0,-1) if quick
+  panic make Error 'Use --quick once at the end of domain status' if '--quick' in args
+  [action, folder, origin, port, addresses...] = args
+  panic make Error 'Supply a domain directory' unless folder
+  dir = resolve folder
+  if action is 'init'
+    return initialize dir, origin, port, addresses
+  if action is 'init-many' and args.length is 3
+    return initializeMany dir, origin
+  if action is 'monitor' and args.length isnt 2
+    panic make Error 'Monitor the entire inventory with domain monitor DIR'
+  unless action in ['check','probe','renew','records','status','monitor','history'] and args.length in [2,3]
+    panic make Error 'Use domain init, init-many, records, check, renew, status, monitor, history or probe'
+  stat = fs.lstatSync dir
+  unless stat.isDirectory() and stat.uid is process.getuid() and (stat.mode & 63) is 0
+    panic make Error 'Use a private directory owned by the edge account'
+  # Keep the original single-site result shape for explicitly selected hosts.
+  # Use one lock across the full read, validate, replace and reload sequence.
+  perform = (site) ->
+    return records site if action is 'records'
+    site.step = 'DNS proof'
+    waitForIt proof site, resolver
+    site.step = 'application readiness'
+    return renew dir, site, env, now, handshake if action is 'renew'
+    waitForIt readiness site
+    return probe site if action is 'probe'
+    {origin: site.origin, verified: yes}
+  # Status always returns a uniform inventory, including a single host.
+  selectedSites = (sites) ->
+    if action is 'history'
+      return require('./monitor').history dir,sites,now
+    if action in ['status','monitor']
+      checks = {proof, ready:readiness, peer, renewalDue, probe}
+      scan = (brief) -> require('./status').snapshot dir,sites,resolver,now,checks,brief
+      return scan quick if action is 'status'
+      return require('./monitor').monitor dir,sites,now,scan
+    return perform sites[0] if sites.length is 1
+    sweep sites
+  execute = ->
+    file = join dir, 'sites.json'
+    unless fs.existsSync file
+      panic make Error 'Single-site commands take only the directory' if args.length is 3
+      single = policy JSON.parse fs.readFileSync join(dir,'site.json')
+      return selectedSites [single]
+    sites = group readSites(file), no
+    if args.length is 3
+      selected = _.find sites, (site) -> site.host is origin
+      panic make Error 'Unknown hostname in edge inventory' unless selected
+      return selectedSites [selected]
+    selectedSites sites
+  sweep = (sites) ->
+    # Report failures individually, without echoing ACME or database output.
+    # A later host can still renew if an earlier one lost its DNS proof.
+    results = []
+    ok = yes
+    forEvery site in sites
+      attempt
+        result = waitForIt perform site
+        results.push {host:site.host, ok:yes, result}
+      onFail
+        ok = no
+        results.push {host:site.host, ok:no, step:site.step, error:'Run this command with the hostname to inspect the failure'}
+    {ok, sites:results}
+  return execute() unless action is 'renew'
+  lock = make DatabaseSync join(dir, 'renew.sqlite')
+  attempt
+    lock.exec 'BEGIN IMMEDIATE'
+    waitForIt execute()
+  regardless
+    lock.close()
+
+share {operate, serving, issue}

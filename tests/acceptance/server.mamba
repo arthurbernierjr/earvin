@@ -1,0 +1,186 @@
+# Exercise the npm-installed CLI as both operator and server on loopback.
+# For each app, build two revisions and remove the signer before starting
+# services. Only the receiver gets the PostgreSQL and application bindings.
+# Pair over TLS, approve A, reject a stale digest for B, then promote B and
+# confirm rollback through the same agent and Unix socket.
+# Three readers check Todo isolation or the cafe receipt and menu for
+# EARVIN_SOAK_SECONDS (120 by default per app). During promotion and
+# rollback, retry a read-only check once if the socket closes or resets.
+# The seventh reconnect across both changes fails that app’s run.
+# Stop the receiver gracefully, confirm resume, check the original customer
+# again and prove revocation blocks status with the old operator profile.
+grab fs from 'node:fs'
+grab {join} from 'node:path'
+grab {tmpdir} from 'node:os'
+grab {execFileSync,execFile,spawn} from 'node:child_process'
+grab {promisify} from 'node:util'
+grab {once} from 'node:events'
+grab {setTimeout: sleep} from 'node:timers/promises'
+grab assert from 'node:assert/strict'
+grab {deliver,pair} from '../portable'
+grab {choosePort} from './runtime'
+grab {withStore} from './private'
+grab {viewer} from './tasks'
+grab {journey,request} from './contract'
+
+# Retain the cookie or paid order, never an assumption that a 200 response
+# alone proves the new deployment can see the old customer's records.
+customer = (name, origin, site) ->
+  if name is 'todos'
+    board = waitForIt viewer origin,site
+    other = waitForIt viewer origin,site
+    task = waitForIt board 'addTodo',{title:'Run the remote drill'}
+    return ->
+      assert.deepEqual waitForIt board('listTodos'),[task]
+      assert.deepEqual waitForIt other('listTodos'),[]
+  {paid,token} = waitForIt journey origin,'wardell'
+  call = request origin
+  ->
+    orders = waitForIt call 'GET','/api/orders/history',200,token
+    assert.deepEqual _.pluck(orders,'_id'),[paid._id]
+    assert.equal orders[0].orderTotal,29.75
+    assert.equal (waitForIt call 'GET','/api/items',200,token).length,22
+
+# Exercise both the operator and customer paths during a timed soak. Await
+# every client even on a failed assertion so teardown never races a request.
+soak = (check, change, seconds) ->
+  untilTime = performance.now() + seconds * 1000
+  reconnects = 0
+  switching = no
+  # Graceful reload closes idle HTTP/1.1 sockets. A client may reuse one
+  # just as it closes. Count this separately and reconnect only on this
+  # read-only workload. Any failed retry, later close or HTTP error fails.
+  read = ->
+    attempt
+      waitForIt check()
+    onFail problem
+      # Node may report a reset directly or wrap an idle socket close.
+      code = problem.cause?.code
+      panic problem unless switching and code in ['UND_ERR_SOCKET','ECONNRESET']
+      present "Read reconnect during reload (#{code})"
+      reconnects += 1
+      assert.ok reconnects <= 6
+      waitForIt check()
+  switchRelease = ->
+    duringReload = (update) ->
+      switching = yes
+      attempt
+        waitForIt update()
+        waitForIt read()
+      regardless
+        switching = no
+    waitForIt change duringReload
+  client = ->
+    count = 0
+    loop
+      waitForIt read()
+      count += 1
+      return count if performance.now() >= untilTime
+      waitForIt sleep 20
+  results = waitForIt Promise.allSettled [client(),client(),client(),switchRelease()]
+  forEvery result in results when result.status is 'rejected'
+    panic result.reason
+  present "Graceful reload read reconnects: #{reconnects}"
+  results.slice(0,3).reduce ((total,row) -> total + row.value),0
+
+# Build two distinct revisions. The server receives only the public key,
+# signed archives and the inventory required for its one application.
+exercise = (dir, cli, name, seconds) ->
+  fs.mkdirSync dir,mode:448
+  identity = pair dir
+  build = (label) ->
+    folder = join dir,label
+    fs.mkdirSync folder
+    deliver folder,cli,label,identity,missing,name
+  [a,b] = if name is 'todos' then [build('tasks-a'),build('tasks-b')] otherwise [build('r042'),build('r044')]
+  fs.unlinkSync identity.signer
+  {application,candidate} = a.report.provenance
+  agentDir = join dir,'authority'
+  fs.mkdirSync agentDir,mode:448
+  execFileSync 'openssl',['req','-x509','-newkey','rsa:2048','-nodes','-days','1','-subj','/CN=localhost','-addext','subjectAltName=IP:127.0.0.1','-keyout',join(agentDir,'host.key'),'-out',join(agentDir,'host.crt')],stdio:'ignore'
+  channel = join dir,'receiver.sock'
+  endpoint = waitForIt choosePort()
+  profile = join dir,'operator'
+  invite = join dir,'ticket'
+  invoke = promisify execFile
+  command = (args) ->
+    result = waitForIt invoke cli,args,{cwd:dir,timeout:90000}
+    JSON.parse result.stdout
+  call = (args...) -> command ['remote',profile].concat args
+  start = (role,env) ->
+    proc = spawn cli,[role],{cwd:dir,env,stdio:['ignore','pipe','inherit']}
+    [line] = waitForIt once proc.stdout,'data',signal:AbortSignal.timeout(10000)
+    assert.equal JSON.parse(line).service,role
+    proc
+  stop = (proc) ->
+    if proc and proc.exitCode is nothing and proc.signalCode is nothing
+      done = once proc,'exit'
+      proc.kill 'SIGTERM'
+      waitForIt done
+  waitForIt withStore (bindings) ->
+    port = waitForIt choosePort()
+    common = {PATH:process.env.PATH,EARVIN_SOCKET:channel}
+    agentEnv = Object.assign {},common,{EARVIN_AUTH:agentDir,EARVIN_AGENT_PORT:endpoint,EARVIN_ADDRESS:'127.0.0.1'}
+    receiverEnv = Object.assign {},common,bindings,
+      EARVIN_PORT:port
+      EARVIN_APPLICATION:application
+      EARVIN_SITE:candidate.origin
+      EARVIN_STORE:join(dir,'catalog')
+      EARVIN_PUBLIC_KEY:a.release.publicKey
+      EARVIN_VERSIONS:join(dir,'versions.json')
+      EARVIN_NGINX:process.env.EARVIN_NGINX
+    fs.writeFileSync receiverEnv.EARVIN_VERSIONS,JSON.stringify(candidate.versions)
+    {archive,digest,fingerprint,publicKey} = a.release
+    args = ['--archive',archive,'--expect',fingerprint,'--digest',digest,'--public-key',publicKey,'--json']
+    forEvery action in ['init','seed']
+      execFileSync cli,['state-' + action,'--approve-' + action].concat(args),{cwd:dir,env:receiverEnv}
+    stage = (build,id) ->
+      item = build.release
+      assert.equal (waitForIt call 'stage',item.archive,item.fingerprint,item.digest,id).state,'ready'
+    listener = worker = nothing
+    attempt
+      worker = waitForIt start 'receiver',receiverEnv
+      listener = waitForIt start 'agent',agentEnv
+      waitForIt command ['invite',agentDir,'https://127.0.0.1:' + endpoint,invite]
+      assert.ok (waitForIt command ['enroll',invite,profile]).paired
+      assert.equal (waitForIt call 'preflight').state,'idle'
+      waitForIt stage a,'first'
+      waitForIt call 'approve',digest,'first'
+      check = waitForIt customer name,'http://127.0.0.1:' + port,candidate.origin
+      waitForIt check()
+      present "PASS #{name} installed CLI, initial database, TLS pairing and live customer data"
+      switchNow = (duringReload) ->
+        waitForIt stage b,'second'
+        waitForIt assert.rejects call('approve',digest,'second')
+        assert.equal (waitForIt call 'status').observed,digest
+        waitForIt duringReload -> call 'approve',b.release.digest,'second'
+        assert.equal (waitForIt call 'report').serving,b.release.digest
+        plan = waitForIt call 'rollback',digest
+        waitForIt duringReload -> call 'confirm',plan.approval
+        assert.equal (waitForIt call 'report').serving,digest
+      count = waitForIt soak check,switchNow,seconds
+      present "PASS #{name} #{count} verified customer checks across rejected approval, switch and rollback in at least #{seconds}s"
+      waitForIt stop worker
+      worker = waitForIt start 'receiver',receiverEnv
+      review = waitForIt call 'resume'
+      waitForIt call 'confirm',review.approval
+      waitForIt check()
+      waitForIt command ['revoke',agentDir]
+      waitForIt assert.rejects call('status')
+      present "PASS #{name} reviewed restart, original session and revoked access"
+    regardless
+      waitForIt stop listener
+      waitForIt stop worker
+
+root = fs.mkdtempSync join(tmpdir(),'earvin-host-')
+attempt
+  duration = Number(process.env.EARVIN_SOAK_SECONDS orElse 120)
+  assert.ok Number.isSafeInteger(duration) and duration >= 0
+  [pack] = JSON.parse execFileSync 'npm',['pack','--ignore-scripts','--json','--pack-destination',root]
+  fs.writeFileSync join(root,'package.json'),'{"private":true}'
+  execFileSync 'npm',['install','--ignore-scripts','--no-audit','--no-fund',join(root,pack.filename)],cwd:root
+  cli = join root,'node_modules/.bin/earvin'
+  forEvery name in ['todos','goat-cafe']
+    waitForIt exercise join(root,name),cli,name,duration
+regardless
+  fs.rmSync root,recursive:yes,force:yes

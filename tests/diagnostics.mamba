@@ -1,0 +1,58 @@
+# Keep the default view bounded and ensure historical success cannot
+# stand in for a live application. Neither test needs a real customer.
+# Interleave journal entries to check ordering, truncation and the public
+# fields left after retention. Then let a foreign loopback server answer a
+# readiness check. Its response cannot establish the serving release or
+# leak into a status report, even when the expected digest is known.
+grab {test} from 'node:test'
+grab assert from 'node:assert/strict'
+grab {catalog} from '../dist/engine/retention'
+grab {report} from '../dist/engine/diagnostics'
+grab http from 'node:http'
+grab {once} from 'node:events'
+
+# A long trace returns its latest contiguous suffix in ascending order,
+# even if unrelated requests were interleaved in the same journal.
+test 'bound the diagnostic window and refuse ambiguous request IDs', ->
+  shelf = catalog()
+  attempt
+    forEvery n in [1..36]
+      digest = String n
+      shelf.save {digest, request: 'trial', phase: 'checking', generation: digest}
+      shelf.save {digest, request: "other-#{n}", phase: 'switching', generation: digest}, Buffer.from digest
+      metadata = {keepReleases: 2, commit: "revision-#{n}", versions: {NEVER_PRINT: 1}}
+      shelf.record 'promote', nothing, {digest, fingerprint: digest, metadata}
+    result = shelf.recent()
+    assert.equal result.transitions.length, 25
+    assert.equal result.activations.length, 10
+    assert.equal result.activations[0].revision, 'revision-36'
+    assert.equal result.activations[2].revision, nothing
+    assert.ok not JSON.stringify(result).includes 'NEVER_PRINT'
+    forEvery id in [nothing, '', 'x/y', 'x'.repeat(81)]
+      assert.throws (-> shelf.trace id), /Expected/
+    assert.throws (-> shelf.trace 'absent'), /Unknown/
+    trace = shelf.trace 'trial'
+    assert.equal trace.steps.length, 32
+    assert.equal trace.truncated, yes
+    assert.equal trace.steps[0].generation, '5'
+    assert.equal trace.steps[31].generation, '36'
+    assert.equal shelf.trace('other-2').truncated, no
+  regardless
+    shelf.close()
+
+# An answering HTTP server alone has no authority to claim a deployment.
+test 'suppress foreign response data and keep the expected identity separate', ->
+  server = http.createServer (req, res) ->
+    res.setHeader 'X-Earvin-Release', 'other-private-header'
+    res.end '{"live":true,"ready":true,"info":"private-body"}'
+  server.listen 0, '127.0.0.1'
+  waitForIt once server, 'listening'
+  attempt
+    slot = {digest: 'reviewed', generation: 'g', metadata: {}, workerSecret: 'private-key', handle: {workerInfo: {pid: 0, stamp: 'gone'}}}
+    sample = waitForIt report 'http://127.0.0.1:' + server.address().port, 'active', slot, nothing, {}
+    assert.equal sample.health, 'unverified'
+    assert.equal sample.serving, nothing
+    assert.equal sample.expected.digest, 'reviewed'
+    assert.ok not JSON.stringify(sample).includes 'private'
+  regardless
+    server.close()

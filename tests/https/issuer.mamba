@@ -1,0 +1,49 @@
+# Disposable CA with real HTTP-01 validation. Trust its root only in the
+# test child's Node process, OpenSSL store and Chromium profile.
+# Generate a certificate for Pebble's own endpoint and use it to fetch
+# the distinct root that signs the application certificates. Populate the
+# temporary NSS databases, direct Certbot to the local directory and run
+# one selected scenario. The issuer stops when that child returns or fails.
+grab fs from 'node:fs'
+grab {join} from 'node:path'
+grab {tmpdir, networkInterfaces} from 'node:os'
+grab {execFileSync, spawn} from 'node:child_process'
+grab assert from 'node:assert/strict'
+
+assert.deepEqual Object.keys(networkInterfaces()), ['lo']
+work = tmpdir()
+certificate = join work, 'endpoint.crt'
+privateKey = join work, 'endpoint.key'
+root = join work, 'root.pem'
+execFileSync 'openssl', ['req','-x509','-newkey','rsa:2048','-nodes','-days','2','-subj','/CN=localhost','-addext','subjectAltName=IP:127.0.0.1,DNS:localhost','-keyout',privateKey,'-out',certificate], stdio: 'ignore'
+pebble =
+  listenAddress: '127.0.0.1:14000'
+  managementListenAddress: '127.0.0.1:15000'
+  certificate: certificate
+  privateKey: privateKey
+  httpPort: 80
+  tlsPort: 443
+  retryAfter: {authz: 1, order: 1}
+  profiles: {default: {description: 'Isolated application', validityPeriod: 7776000}}
+config = join work, 'pebble.json'
+fs.writeFileSync config, JSON.stringify {pebble}
+env = Object.assign {}, process.env, {PEBBLE_VA_NOSLEEP: '1', PEBBLE_WFE_NONCEREJECT: '0', PEBBLE_AUTHZREUSE: '0'}
+ca = spawn env.EARVIN_PEBBLE, ['-config',config,'-dnsserver','127.0.0.1:53'], {env, stdio: 'inherit'}
+attempt
+  execFileSync 'curl', ['-fsS','--retry','6','--retry-connrefused','--retry-delay','1','--cacert',certificate,'https://127.0.0.1:15000/roots/0','-o',root]
+  forEvery path in ['.pki/nssdb','.local/share/pki/nssdb']
+    db = join work, path
+    fs.mkdirSync db, recursive: yes
+    execFileSync env.EARVIN_CERTUTIL, ['-N','--empty-password','-d','sql:' + db]
+    execFileSync env.EARVIN_CERTUTIL, ['-A','-n','Earvin fixture','-t','C,,','-i',root,'-d','sql:' + db]
+  env.REQUESTS_CA_BUNDLE = certificate
+  env.NODE_EXTRA_CA_CERTS = root
+  env.SSL_CERT_FILE = root
+  env.EARVIN_ACCEPT_TERMS = 'yes'
+  env.EARVIN_ACME_EMAIL = 'operator@earvin.test'
+  env.EARVIN_ACME_DIRECTORY = 'https://127.0.0.1:14000/dir'
+  suite = if env.EARVIN_TODOS is 'yes' then 'tests/https/todos.mamba' otherwise 'tests/https/cafe.mamba'
+  suite = 'tests/https/shared.mamba' if env.EARVIN_SHARED is 'yes'
+  execFileSync process.execPath, ['-r','mambascript/register',suite], {env, stdio: 'inherit'}
+regardless
+  ca.kill()

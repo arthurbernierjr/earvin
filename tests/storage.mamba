@@ -1,0 +1,122 @@
+# Catalog upgrade and I/O regression checks use isolated real SQLite files.
+# They exercise the same checkpoint calls as a traffic switch without the
+# surrounding HTTP requests, so the write accounting belongs to Earvin.
+# Populate the legacy inline archive tables by hand and reopen them through
+# catalog. A pending reload must keep its bytes even when the digest is also
+# retained. Linux process counters expose duplicate writes, and a malformed
+# snapshot checks that a failed schema migration preserves the old tables.
+grab {test} from 'node:test'
+grab assert from 'node:assert/strict'
+grab fs from 'node:fs'
+grab {tmpdir} from 'node:os'
+grab {join} from 'node:path'
+grab {DatabaseSync} from 'node:sqlite'
+grab {catalog} from '../dist/engine/retention'
+
+# An old coordinator died while changing generations. Its only copy of
+# the new archive lives in the snapshot row. A retained rollback may also
+# have an incoming copy of a release that is already on the shelf.
+test 'move inline archives into the catalog without losing a pending reload', ->
+  forEvery digest in ['new', 'old']
+    store = fs.mkdtempSync join(tmpdir(), 'earvin-upgrade-')
+    file = join store, 'releases.sqlite'
+    db = make DatabaseSync file
+    snapshot = {request: 'upgrade', phase: 'reloading', pending: {digest}, digest, change: {generation: 'next'}}
+    db.exec """
+      CREATE TABLE releases (
+        digest TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, metadata TEXT NOT NULL,
+        archive BLOB NOT NULL, activated INTEGER NOT NULL UNIQUE
+      );
+      CREATE TABLE coordinator (singleton INTEGER PRIMARY KEY, snapshot TEXT, incoming BLOB);
+      CREATE TABLE events (id INTEGER PRIMARY KEY, at TEXT, action TEXT, previous TEXT, digest TEXT);
+      INSERT INTO events VALUES(1, 'earlier', 'promote', NULL, 'old');
+    """
+    db.prepare('INSERT INTO releases VALUES (?, ?, ?, ?, ?)').run 'old', 'first', '{}', Buffer.from('old'), 1
+    db.prepare('INSERT INTO coordinator VALUES (1, ?, ?)').run JSON.stringify(snapshot), Buffer.from(digest)
+    db.close()
+    shelf = catalog store
+    attempt
+      assert.deepEqual shelf.load(), snapshot
+      assert.equal shelf.read('old').archive.toString(), 'old'
+      assert.equal shelf.incoming(digest).toString(), digest
+      assert.deepEqual _.pluck(shelf.list(), 'digest'), ['old']
+      assert.equal shelf.events()[0].digest, 'old'
+      shelf.clear()
+      assert.equal shelf.read('old').archive.toString(), 'old'
+      assert.throws (-> shelf.incoming 'new'), /Missing/
+    regardless
+      shelf.close()
+      fs.rmSync store, recursive: yes, force: yes
+
+# Booting makes verified bytes durable before approval. Exercise each
+# exit from staging and prove cleanup releases the key for a fresh retry.
+test 'a private archive stays off the rollback list and ends with its attempt', ->
+  shelf = catalog()
+  bytes = Buffer.from 'candidate'
+  record = (phase) -> {request:'staging',generation:nothing,digest:'new',phase}
+  attempt
+    forEvery phase in ['discarded','interrupted','rejected']
+      shelf.save record('booting'),bytes
+      assert.deepEqual shelf.incoming('new'),bytes
+      assert.deepEqual shelf.list(),[]
+      assert.deepEqual shelf.events(),[]
+      shelf.save record phase
+      assert.throws (-> shelf.incoming 'new'), /Missing/
+  regardless
+    shelf.close()
+
+# Count process writes, including SQLite's journal. Allow plenty of room
+# for metadata while rejecting even one extra full archive copy. Changing
+# snapshot length deliberately moves the old inline BLOB's page boundaries.
+test 'a promotion writes its archive once and a resume only writes metadata', ->
+  store = fs.mkdtempSync join(tmpdir(), 'earvin-io-')
+  shelf = catalog store
+  bytes = Buffer.alloc 4 * 1024 * 1024, 42
+  item = {digest: 'cafe', fingerprint: 'plan', metadata: {keepReleases: 2}}
+  written = -> Number fs.readFileSync('/proc/self/io', 'utf8').match(/wchar: (\d+)/)[1]
+  switchCafe = (action, archive) ->
+    entry = (phase) -> {request: action, digest: item.digest, generation: 'next', phase, details: 'x'.repeat(1900)}
+    before = written()
+    shelf.save entry('booting'), archive if archive
+    shelf.save entry 'switching'
+    shelf.save entry phase forEvery phase in ['reload-intent', 'reloading', 'checking', 'draining']
+    shelf.record action, nothing, item, entry('committed')
+    shelf.save entry 'active'
+    written() - before
+  attempt
+    first = switchCafe 'promote', bytes
+    assert.ok first < bytes.length + 1048576, "Promotion wrote #{first} bytes"
+    second = switchCafe 'resume', nothing
+    assert.ok second < 1048576, "Resume wrote #{second} bytes"
+    assert.deepEqual shelf.read(item.digest).archive, bytes
+    assert.equal shelf.events().length, 2
+    assert.equal shelf.history().length, 15
+    # A failed checkpoint must roll back its new archive too.
+    assert.throws -> shelf.save {digest: 'invalid'}, Buffer.from('test')
+    assert.throws (-> shelf.incoming 'invalid'), /Missing/
+    assert.equal shelf.load().phase, 'active'
+  regardless
+    shelf.close()
+    fs.rmSync store, recursive: yes, force: yes
+
+# A broken pending record cannot be migrated. The earlier table and its
+# signed evidence must both survive the failed schema transaction.
+test 'failed migration leaves the original catalog intact', ->
+  store = fs.mkdtempSync join(tmpdir(), 'earvin-upgrade-failure-')
+  file = join store, 'releases.sqlite'
+  db = make DatabaseSync file
+  db.exec """
+    CREATE TABLE releases (digest TEXT PRIMARY KEY, archive BLOB NOT NULL, activated INTEGER);
+    INSERT INTO releases VALUES ('old', x'1234', 1);
+    CREATE TABLE coordinator (singleton INTEGER PRIMARY KEY, snapshot TEXT, incoming BLOB);
+    INSERT INTO coordinator VALUES (1, '{"change":{}}', x'1234');
+  """
+  db.close()
+  assert.throws (-> catalog store), /store is unavailable/
+  previous = make DatabaseSync file
+  attempt
+    assert.equal previous.prepare('SELECT hex(archive) AS data FROM releases').get().data, '1234'
+    assert.equal previous.prepare('SELECT hex(incoming) AS data FROM coordinator').get().data, '1234'
+  regardless
+    previous.close()
+    fs.rmSync store, recursive: yes, force: yes

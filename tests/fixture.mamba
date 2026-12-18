@@ -1,0 +1,50 @@
+# Every plan test uses a scratch Git repository with no developer identity or hooks.
+# withProject copies one spec app, commits a reproducible starting point and
+# gives the callback Git helpers plus a CLI runner that checks the exit code.
+# The callback must finish synchronously. Its entire parent directory goes
+# away on return, so copy any receiver inputs out before leaving the callback.
+# refs and bindings supply the same version numbers to engine and CLI callers.
+grab fs from 'node:fs'
+grab {execFileSync, spawnSync} from 'node:child_process'
+grab {join, resolve, basename} from 'node:path'
+grab {tmpdir} from 'node:os'
+grab assert from 'node:assert/strict'
+
+base = resolve __dirname, '..'
+refs = POSTGRES_URI: 1, SECRET: 1, KOFU_SESSION_KEY: 1
+bindings = join base, 'tests/acceptance/bindings.json'
+cli = join base, 'dist/cli/earvin.js'
+
+# Use only the example sources. No dependencies or previous builds enter Git.
+withProject = (work, format = 'sha1', application = 'goat-cafe') ->
+  parent = fs.mkdtempSync join(tmpdir(), 'earvin-plan-')
+  root = join parent, application
+  env =
+    PATH: process.env.PATH
+    HOME: parent
+    GIT_CONFIG_NOSYSTEM: '1'
+    GIT_CONFIG_GLOBAL: '/dev/null'
+    GIT_AUTHOR_DATE: '2026-01-01T00:00:00Z'
+    GIT_COMMITTER_DATE: '2026-01-01T00:00:00Z'
+  # Fix author and date to keep the example reproducible in independent installs.
+  git = (args) ->
+    flags = ['-c', 'user.name=Earvin Tests', '-c', 'user.email=tests@example.invalid', '-c', 'core.hooksPath=/dev/null']
+    execFileSync 'git', flags.concat(args), {cwd: root, env, encoding: 'utf8'}
+  commit = ->
+    git ['add', '--all']
+    git ['commit', '--quiet', '-m', 'Fixture snapshot']
+  # Exercise the compiled command exactly as a consumer does, including exit status.
+  run = (args, code = 0) ->
+    output = spawnSync process.execPath, [cli].concat(args), {cwd: root, env: Object.assign({}, process.env, {HOME: parent}), encoding: 'utf8'}
+    assert.equal output.status, code, output.stderr + output.stdout
+    output.stdout + output.stderr
+  attempt
+    keep = (name) -> basename(name) not in ['.git', '.wardell', 'node_modules', '.env', 'coverage']
+    fs.cpSync join(base, 'spec', application), root, recursive: yes, filter: keep
+    git ['init', '--quiet', '--initial-branch=main', "--object-format=#{format}"]
+    commit()
+    work {root, git, commit, run}
+  regardless
+    fs.rmSync parent, recursive: yes, force: yes
+
+share {withProject, refs, bindings}

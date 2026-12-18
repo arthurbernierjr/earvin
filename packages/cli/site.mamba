@@ -1,0 +1,38 @@
+# Serve a public, static site behind NGINX. PM2 sets the release
+# directory and private port. Read only regular web assets at startup.
+# Never publish dotfiles, directories, links, source maps or diagnostics.
+grab fs from 'node:fs'
+grab http from 'node:http'
+grab {join} from 'node:path'
+
+site = (root) ->
+  types = {html:'text/html',css:'text/css',gif:'image/gif',png:'image/png',jpg:'image/jpeg',webp:'image/webp',js:'text/javascript'}
+  files = make Map()
+  names = fs.readdirSync root
+  forEvery dir in ['images','styles','scripts'] when names.includes(dir) and fs.lstatSync(join(root,dir)).isDirectory()
+    names.push dir + '/' + entry forEvery entry in fs.readdirSync join(root,dir)
+  forEvery name in names when /^(?:(?:images|styles|scripts)\/)?[a-zA-Z0-9_-]+\.(html|css|gif|png|jpg|webp|js)$/.test name
+    file = join root,name
+    if fs.lstatSync(file).isFile()
+      files.set '/' + name, {type:types[name.split('.')[1]],body:fs.readFileSync(file)}
+  panic make Error 'Expected a top-level index.html' unless files.has '/index.html'
+  files.set '/',files.get('/index.html')
+  # Report broken local image, script and stylesheet references without
+  # following any URL or returning filenames from untrusted HTML.
+  html = files.get('/').body.toString()
+  references = Array.from html.matchAll /<(?:img|script|link)\b[^>]*?\b(?:src|href)=["']\/?((?:(?:images|styles|scripts)\/)?[\w-]+\.[a-z]+)["']/gi
+  incomplete = references.some (match) -> not files.has '/' + match[1]
+  files.set '/_wardell/ready',{type:'application/json',body:JSON.stringify({ready:yes,incomplete})}
+  http.createServer (req,res) ->
+    item = files.get req.url.split('?')[0]
+    unless item and req.method in ['GET','HEAD']
+      res.writeHead 404
+      return res.end()
+    res.writeHead 200,{'Content-Type':item.type,'X-Content-Type-Options':'nosniff'}
+    res.end item.body
+
+server = site process.cwd()
+server.listen Number(process.env.PORT), '127.0.0.1'
+close = -> server.close()
+process.once 'SIGTERM', close
+process.once 'SIGINT', close

@@ -1,0 +1,84 @@
+# snapshot checks up to four hosts at a time for domain status and monitor.
+# Each starts with independent DNS, TLS and private readiness observations.
+# Keep whatever succeeded when a dependency fails, leaving raw errors out
+# of the report. A confirmed release can still have failed DNS or a due leaf.
+#
+# identity also supplies renewal with a validated proxy digest and generation.
+# Here both must survive the local HTTPS walk unchanged, including a quick
+# homepage scan. Withhold the release if a switch interrupts the walk, the
+# probe fails or this host's configuration disagrees with the current routes
+# and certificate. Checking the rendered section also covers unvisited paths.
+grab fs from 'node:fs'
+grab {join} from 'node:path'
+grab {configuration,refresh} from './edge'
+
+# A failed dependency contributes one unavailable observation. Never
+# forward raw exception text, headers, URLs or response bodies to the report.
+observe = (read) ->
+  attempt
+    waitForIt read()
+  onFail
+    nothing
+
+# Match the exact private proxy identity before and after the edge walk.
+# Neither the application nor a historical release record supplies this ID.
+identity = (site, checks) ->
+  headers = waitForIt checks.ready site
+  digest = headers['x-earvin-release']
+  generation = headers['x-earvin-generation']
+  unless /^[a-f0-9]{64}$/.test(digest) and /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(generation)
+    panic make Error 'Missing proxy identity'
+  {digest,generation}
+
+# Check the entire signed route list, even endpoints that a read-only
+# probe cannot exercise. Compare only this host's section on a shared edge.
+matches = (dir, site, leaf) ->
+  pair = 'pair-' + leaf.fingerprint256.replaceAll(':','')
+  text = fs.readFileSync join(dir,'edge.conf'), 'utf8'
+  expected = if site.folder then refresh(text,site,pair) otherwise configuration(site,pair)
+  text is expected
+
+# DNS proof, TLS and readiness are independent. For example, a missing
+# TXT record can block the next renewal while the current site still works.
+inspectSite = (dir, site, resolver, now, checks, quick) ->
+  proof = observe -> checks.proof site, resolver
+  peer = observe -> checks.peer site
+  first = observe -> identity site, checks
+  [verified,leaf,start] = waitForIt Promise.all [proof,peer,first]
+  host = site.host
+  dns = if verified then 'verified' otherwise 'failed'
+  application = if start then 'ready' otherwise 'unverified'
+  certificate = 'unverified'
+  expires = release = nothing
+  config = routes = 'unchecked'
+  if leaf
+    certificate = if checks.renewalDue(leaf, now) then 'due' otherwise 'valid'
+    expires = make Date(leaf.validTo).toISOString()
+  if leaf and start
+    result = waitForIt observe -> checks.probe site, start.digest, quick, leaf.fingerprint256
+    routes = if result then result.routes otherwise 'failed'
+    end = waitForIt observe -> identity site, checks
+    if not end or start.digest isnt end.digest or start.generation isnt end.generation
+      application = 'unstable'
+    otherwise
+      aligned = waitForIt observe -> matches dir, site, leaf
+      config = if aligned then 'current' otherwise 'mismatch'
+      release = start if result and aligned
+  ok = Boolean release and verified and certificate is 'valid'
+  measuredAt = make Date().toISOString()
+  {host,ok,dns,certificate,expires,application,config,routes,release,measuredAt}
+
+# At most four simultaneous site walks, in inventory order. Always
+# finish healthy siblings when a different application is unavailable.
+snapshot = (dir, inventory, resolver, now, checks, quick) ->
+  sites = []
+  read = (site) -> inspectSite dir, site, resolver, now, checks, quick
+  while sites.length < inventory.length
+    batch = inventory.slice sites.length, sites.length + 4
+    rows = waitForIt Promise.all batch.map read
+    sites.push rows...
+  healthy = sites.filter((row) -> row.ok).length
+  mode = if quick then 'quick' otherwise 'full'
+  {ok:healthy is sites.length, mode, healthy, sites}
+
+share {snapshot,identity}

@@ -1,0 +1,28 @@
+# The builder runs this short-lived program from the assembled release.
+# Resolve both the Mamba loader and app.mamba from that directory so the
+# factory sees the production dependencies. Supply the planned HTTPS origin
+# and disposable credentials through both the environment and its argument.
+#
+# The factory must expose models before anyone calls connect or listen.
+# Use the same hash as store.prepare, stop the app, then print the digest
+# alone. A rejected factory or shutdown fails the stage. Logging to stdout
+# alongside the digest makes the builder reject the result as ambiguous.
+grab {createRequire} from 'node:module'
+grab {resolve} from 'node:path'
+grab {layout} from './store'
+
+load = createRequire resolve 'package.json'
+load 'mambascript/register'
+settings =
+  NODE_ENV: 'production'
+  WARDELL_KOFU: 'yes'
+  KOFU_ORIGIN: process.argv[2]
+  PORT: '0'
+  POSTGRES_URI: 'postgresql://build@127.0.0.1/earvin_build'
+  SECRET: 'build-only-a-'.repeat 8
+  KOFU_SESSION_KEY: 'build-only-b-'.repeat 8
+Object.assign process.env,settings
+app = waitForIt load('./app.mamba') settings
+value = layout app
+waitForIt app.stop()
+present value

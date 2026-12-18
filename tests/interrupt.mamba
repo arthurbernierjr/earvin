@@ -1,0 +1,249 @@
+# Interruption recovery on the signed, complete Goat Cafe with a real
+# postmaster, two distinct Wardell processes and a local NGINX master.
+# Kill the disposable controller at successive checkpoints, then reopen
+# its store on the same port. Compare fresh proxy observations with saved
+# events and the customer's receipts. Retries must recognize completed
+# requests. A draining checkout must finish once and an ambiguous reload
+# must block further changes until the controller can reconcile it.
+# Finally leave an active record behind after all serving processes exit.
+# Reopening must block deployment until a clean stop clears that record.
+# A reviewed resume then serves both receipts from the retained release.
+grab {test} from 'node:test'
+grab assert from 'node:assert/strict'
+grab {DatabaseSync} from 'node:sqlite'
+grab fs from 'node:fs'
+grab {join} from 'node:path'
+grab {tmpdir} from 'node:os'
+grab {spawn} from 'node:child_process'
+grab {once} from 'node:events'
+grab {traffic} from '../dist/engine/traffic'
+grab {catalog} from '../dist/engine/retention'
+grab {identity, owner, directory} from '../dist/engine/ownership'
+grab {readArchive} from '../dist/engine/archive'
+grab {observe, awaitChange} from '../dist/engine/nginx'
+grab {releases} from './acceptance/twins'
+grab {withStore, setup} from './acceptance/private'
+grab {choosePort} from './acceptance/runtime'
+grab {interrupt} from './acceptance/crash'
+grab {journey, request} from './acceptance/contract'
+
+# Simulate a truncated transfer, a failed SQLite write
+# and a stalled detached worker. No unverified process should be signalled.
+test 'ownership, transfer bounds and atomic recovery records', ->
+  root = fs.mkdtempSync join(tmpdir(), 'earvin-owner-')
+  shelf = catalog root
+  attempt
+    file = join root, 'partial'
+    fs.writeFileSync file, Buffer.alloc 300000
+    assert.throws (-> readArchive file, -> fs.truncateSync file), /Incomplete/
+    assert.throws -> shelf.save {}
+    assert.equal shelf.load(), nothing
+    assert.throws (-> directory root, 'candidate'), /Unexpected/
+    assert.equal identity(-1), nothing
+    sibling = spawn process.execPath, ['-']
+    closed = once sibling, 'exit'
+    assert.equal identity(sibling.pid), nothing
+    sibling.stdin.end()
+    waitForIt closed
+    child = spawn process.execPath, ['-'], detached: yes
+    done = once child, 'exit'
+    stamp = identity child.pid
+    assert.ok stamp
+    assert.equal owner(child.pid, 'stale').kill('SIGTERM'), no
+    waitForIt owner(child.pid, stamp).stop 'SIGSTOP', 0
+    assert.equal (waitForIt done)[1], 'SIGKILL'
+  regardless
+    shelf.close()
+    fs.rmSync root, recursive: yes, force: yes
+
+# One user has a paid order and an open cart. Interrupt a second checkout
+# during drain and later read both receipts with that user's original token.
+test 'interruption across transfer, activation, reload, commit and drain', (t) ->
+  waitForIt releases (a, b) ->
+    withStore (env, outage) ->
+      initial = a.release
+      waitForIt setup initial, env
+      store = join a.destination, '..', 'restart-store'
+      port = Number waitForIt choosePort()
+      origin = "http://127.0.0.1:#{port}"
+      open = -> traffic port, initial.publicKey, env, undefined, {store}
+      crash = (crashAt, release, action = 'promote') ->
+        target = Object.assign {}, release, {requestId: crashAt}
+        waitForIt interrupt env, {port, store, initial, target, crashAt, action}
+      session = nothing
+      attempt
+        waitForIt crash 'transferring', b.release
+        original = waitForIt observe origin
+        assert.equal original.digest, initial.digest
+        user = waitForIt journey origin, 'wardell'
+        waitForIt crash 'qualifying', b.release
+        # The new archive is durable but has no approval. Recovery must
+        # prune it so staging the same bytes again cannot hit a duplicate.
+        waitForIt crash 'booting', b.release
+        assert.deepEqual waitForIt observe(origin), original
+        waitForIt crash 'switching', b.release
+        assert.deepEqual waitForIt observe(origin), original
+        waitForIt crash 'reloading', b.release
+        changed = -> (waitForIt observe origin)?.digest is b.release.digest
+        waitForIt awaitChange changed, 4000
+        waitForIt crash 'committed', initial, 'rollback'
+        back = waitForIt observe origin
+        assert.equal back.digest, initial.digest
+        assert.notEqual back.generation, original.generation
+        cart = '/api/orders/cart'
+        headers = Authorization: "Bearer #{user.token}"
+        completed = no
+        checkout = fetch origin + cart + '/checkout', method: 'POST', headers: Object.assign({}, headers, {'x-hold-for-test': 'yes'})
+        checkout.then (-> completed = yes), (-> completed = yes)
+        held = ->
+          response = waitForIt fetch origin + cart, {headers}
+          waitForIt response.json()
+          response.headers.get('x-holding') is 'true'
+        waitForIt awaitChange held, 2000
+        waitForIt crash 'draining', b.release, 'rollback'
+        assert.ok waitForIt changed()
+        assert.equal completed, no
+        assert.throws (-> traffic 1024 + (port % 2), initial.publicKey, env, undefined, {store}), /original traffic/
+        session = open()
+        assert.throws open, /already open/
+        assert.equal (waitForIt session.status()).state, 'reconciling'
+        restarting = session.reconcile()
+        waitForIt assert.rejects session.stage(initial), /busy/
+        receipt = waitForIt checkout
+        assert.equal receipt.status, 200
+        assert.equal receipt.headers.get('x-earvin-release'), initial.digest
+        paid = waitForIt receipt.json()
+        assert.equal paid.orderTotal, 2.85
+        assert.equal paid._id, user.fresh._id
+        assert.equal (waitForIt restarting).state, 'active'
+        assert.equal (waitForIt session.reconcile()).observed, b.release.digest
+        call = request origin
+        receipts = waitForIt call 'GET', '/api/orders/history', 200, user.token
+        assert.deepEqual _.pluck(receipts, '_id').sort(), [user.paid._id, paid._id].sort()
+        retry = Object.assign {}, b.release, {requestId: 'reloading'}
+        assert.equal (waitForIt session.stage retry).phase, 'active'
+        assert.equal (waitForIt session.promote retry.digest, retry.requestId).duplicate, yes
+        waitForIt assert.rejects session.promote(initial.digest, retry.requestId), /Conflicting/
+        waitForIt assert.rejects session.promote(initial.digest, 'unknown'), /Unknown/
+        waitForIt assert.rejects session.stage({requestId: 'invalid id'}), /short request/
+        waitForIt assert.rejects session.stage({digest: 'bad'}), /SHA-256/
+        {events, journal} = session.releases()
+        assert.deepEqual _.pluck(events, 'action'), ['promote','promote','rollback','rollback']
+        assert.deepEqual _.pluck(journal.filter((row) -> row.phase is 'interrupted'), 'request'), ['transferring','qualifying','booting','switching']
+        fs.mkdirSync 'artifacts/interruption', recursive: yes
+        fs.writeFileSync 'artifacts/interruption/timeline.json', JSON.stringify({events, journal}, null, 2)
+        waitForIt outage ->
+          assert.equal (waitForIt session.status()).state, 'reconciling'
+          assert.equal (waitForIt session.reconcile()).state, 'reconciling'
+          waitForIt assert.rejects session.plan(initial.digest), /reconciliation/
+        assert.equal (waitForIt session.reconcile()).state, 'active'
+        waitForIt journey origin, 'wardell'
+        # Reject the very last SQLite update after the new activation
+        # already committed. The serving app and its original receipts must
+        # survive. Retrying cleanup cannot create a second activation.
+        plan = waitForIt session.plan initial.digest
+        prepare = DatabaseSync.prototype.prepare
+        injection = t.mock.method DatabaseSync.prototype,'prepare', (sql) ->
+          statement = prepare.call this,sql
+          return statement unless sql.startsWith 'UPDATE coordinator SET snapshot=?'
+          run: (raw) ->
+            panic make Error 'active checkpoint failed' if JSON.parse(raw).phase is 'active'
+            statement.run raw
+        waitForIt assert.rejects session.confirm(plan.approval),/active checkpoint failed/
+        injection.mock.restore()
+        assert.equal (waitForIt session.status()).state,'reconciling'
+        assert.equal (waitForIt observe origin).digest,initial.digest
+        assert.equal session.releases().journal.at(-1).phase,'committed'
+        assert.equal (waitForIt session.reconcile()).state,'active'
+        assert.equal session.releases().events.length,5
+        assert.equal (waitForIt call 'GET','/api/orders/history',200,user.token).length,2
+      regardless
+        session = open() unless session
+        waitForIt session.stop()
+      assert.equal waitForIt observe(origin), nothing
+
+      # Interrupt the very first resume before spawn. There is no observed
+      # generation yet. Reconciliation must never synthesize a success.
+      waitForIt interrupt env, {port, store, initial, action: 'resume', crashAt: 'reload-intent'}
+      session = open()
+      attempt
+        snapshot = waitForIt session.reconcile()
+        assert.equal snapshot.state, 'reconciling'
+        assert.equal snapshot.observed, nothing
+        assert.equal session.releases().events.length, 5
+      regardless
+        waitForIt session.stop()
+      # Reproduce a stale active snapshot after losing every process.
+      # Shut the real processes down but suppress only the final SQL clear.
+      # The owner must first confirm the outage, then stop, reopen and
+      # approve resume from retained bytes. No original archive is supplied.
+      session = open()
+      attempt
+        review = waitForIt session.plan()
+        assert.equal review.digest,initial.digest
+        waitForIt session.confirm review.approval
+        assert.equal (waitForIt observe origin).digest,initial.digest
+      regardless
+        execute = DatabaseSync.prototype.exec
+        keep = t.mock.method DatabaseSync.prototype,'exec', (sql) ->
+          execute.call this,sql unless sql is 'UPDATE coordinator SET snapshot=NULL'
+        attempt
+          waitForIt session.stop()
+        regardless
+          keep.mock.restore()
+      assert.equal waitForIt observe(origin),nothing
+      session = open()
+      attempt
+        assert.equal (waitForIt session.reconcile()).state,'reconciling'
+        waitForIt assert.rejects session.plan(),/reconciliation/
+        assert.equal session.releases().events.length,6
+      regardless
+        waitForIt session.stop()
+      session = open()
+      attempt
+        assert.equal (waitForIt session.status()).state,'idle'
+        review = waitForIt session.plan()
+        assert.equal review.action,'resume'
+        assert.equal review.digest,initial.digest
+        assert.equal waitForIt observe(origin),nothing
+        waitForIt session.confirm review.approval
+        assert.equal (waitForIt call 'GET','/api/orders/history',200,user.token).length,2
+        assert.equal session.releases().events.length,7
+      regardless
+        waitForIt session.stop()
+      # Once NGINX is running, a crash between replacing the config and
+      # signalling must preserve the old generation and both worker slots.
+      separate = join store, 'other'
+      waitForIt interrupt env, {port, store: separate, initial, target: b.release, action: 'promote', crashAt: 'reload-intent'}
+      session = traffic port, initial.publicKey, env, undefined, {store: separate}
+      attempt
+        snapshot = waitForIt session.reconcile()
+        assert.equal snapshot.state, 'reconciling'
+        assert.equal snapshot.observed, initial.digest
+        assert.equal snapshot.staged, b.release.digest
+        waitForIt assert.rejects session.promote(b.release.digest), /reconciliation/
+        assert.equal session.releases().events.length, 1
+      regardless
+        waitForIt session.stop()
+
+# A restart can also be stopped explicitly before it has inspected its
+# first interrupted extraction. No application was leased or ever served.
+test 'interruption before the first private worker leaves no published release', ->
+  forEvery inspect in [yes, no]
+    store = fs.mkdtempSync join(tmpdir(), 'earvin-empty-')
+    scratch = fs.mkdtempSync join(tmpdir(), 'earvin-candidate-')
+    folder = fs.mkdtempSync join(tmpdir(), 'earvin-nginx-')
+    port = Number waitForIt choosePort()
+    shelf = catalog store
+    shelf.save {port, scratch, request: 'first', phase: 'qualifying', digest: '0'.repeat(64), generation: nothing, proxy: {folder}}
+    shelf.close()
+    session = traffic port, 'unused', {}, undefined, {store}
+    attempt
+      if inspect
+        assert.equal (waitForIt session.reconcile()).state, 'idle'
+        assert.equal session.releases().journal.at(-1).phase, 'interrupted'
+    regardless
+      waitForIt session.stop()
+      fs.rmSync store, recursive: yes, force: yes
+    assert.equal fs.existsSync(scratch), no
+    assert.equal fs.existsSync(folder), no

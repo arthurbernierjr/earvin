@@ -1,0 +1,114 @@
+# Turn the same names NGINX will serve into an operator checklist.
+# DNS checks use this workstation's resolver. Compare the nearest published
+# NS set only when the operator supplied their provider's expected set.
+# A cached response cannot prove that every resolver sees a change yet.
+grab {Resolver} from 'node:dns/promises'
+grab child from 'node:child_process'
+
+# Missing answers and failed lookups need different remedies. Bound every
+# request, including parent lookups for a delegated subdomain.
+lookup = (resolver,kind,name) ->
+  attempt
+    values = waitForIt resolver.resolve name,kind
+    values.map (value) -> value.toLowerCase().replace /\.$/,''
+  onFail issue
+    if issue.code in ['ENODATA','ENOTFOUND'] then [] otherwise nothing
+
+# Stop at the first zone with nameservers. Never guess a zone from the
+# last two labels, which would be wrong for domains under e.g. co.uk.
+zoneFor = (read, host) ->
+  labels = host.split '.'
+  while labels.length > 1
+    zone = labels.join '.'
+    ns = waitForIt read 'NS',zone
+    return {zone,ns} if not ns or ns.length
+    labels.shift()
+  {zone:host,ns:[]}
+
+# Use a full hostname when no authoritative zone can be determined.
+# The server address is revealed only after a local terminal selection.
+records = (target, say, reveal, read) ->
+  ok = yes
+  forEvery name in target.names
+    [{zone,ns},addresses,ipv6,alias] = waitForIt Promise.all [zoneFor(read,name),read('A',name),read('AAAA',name),read('CNAME',name)]
+    label = if not ns?.length then name otherwise if name is zone then '@' otherwise name.slice(0,-zone.length - 1)
+    value = if reveal then target.ip otherwise 'saved server IPv4 (hidden)'
+    say "A    #{label}    →    #{value}    ·    #{name}"
+    if ns?.length
+      say "DNS zone #{zone} · nameservers\n    " + ns.slice().sort().join('\n    ')
+      if target.expected.length
+        unless ns.sort().join(',') is target.expected.slice().sort().join(',')
+          say 'Nameservers differ. Check the delegation with the registrar or parent zone.'
+          say 'Expected\n    ' + target.expected.join('\n    ')
+          ok = no
+      otherwise
+        say 'Compare these names with your DNS provider. No expected set was supplied.'
+    otherwise
+      say 'No zone confirmed. Check registration, delegation and DNSSEC before editing records.'
+      ok = no
+    if not addresses or not ipv6 or not alias
+      say 'DNS lookup failed. Check your resolver and DNSSEC, then try again.'
+      ok = no
+    otherwise
+      if alias.length
+        say 'A CNAME already uses this name. Do not add an A record beside it.'
+        ok = no
+      if ipv6.length
+        say 'AAAA detected. This preset listens on IPv4 only. Check IPv6 routing before proceeding.'
+        ok = no
+      unless addresses.length is 1 and addresses[0] is target.ip
+        say if addresses.length then 'A record mismatch. Check for old addresses, extra records or a CDN proxy.' otherwise 'A record missing. Save it in the active DNS zone.'
+        ok = no
+  unless ok
+    say 'DNS needs attention. Recent edits can stay cached until the old TTL expires.'
+    say 'Check the record name and active nameservers. Retry when they match.'
+  ok
+
+# Request the real URL from the workstation with normal DNS and certificate
+# verification. Check the peer and the host-specific route marker to avoid
+# mistaking another default virtual host for this deployment.
+visit = (name,ip,marker,execute = child.spawnSync,path = '/') ->
+  args = ['-q','--noproxy','*','--silent','--max-time','10','--connect-timeout','5','--output','/dev/null','--dump-header','-','--write-out','%{http_code} %{remote_ip}',"https://#{name}#{path}"]
+  result = execute 'curl',args,{encoding:'utf8',timeout:12000}
+  consider result.status
+    when 0
+      [code,peer] = result.stdout.trim().split('\n').at(-1).split ' '
+      route = result.stdout.match(/^x-earvin-route: ([a-f0-9]+)\r?$/im)?[1]
+      return 'The address changed. Recheck DNS and your local resolver.' unless peer is ip
+      return 'Wrong virtual host. Check the NGINX server name and reload the intended site.' if marker and route isnt marker
+      return 'The web server returned an HTTP error. Check the upstream process and route.' unless /^[23]\d\d$/.test code
+      return ''
+    when 6
+      return 'The workstation could not resolve the name. Check delegation, records and cached DNS.'
+    when 7,28
+      return 'Connection failed. Check the cloud firewall, Ubuntu firewall and NGINX on ports 80 and 443.'
+    when 35,60
+      return 'TLS failed. Check the certificate names, expiry, chain and Certbot renewal.'
+    otherwise
+      return 'Could not complete the HTTPS check. Verify curl is installed and the network is available.'
+
+# Take the same record list through preflight and through the live report.
+# Never contact a mismatched destination just because a name resolves.
+inspect = (target,say,live,reveal = no,read,probe = visit,signals = {}) ->
+  unless read
+    resolver = make Resolver {timeout:1800,tries:2}
+    read = (kind,name) -> lookup resolver,kind,name
+  ok = waitForIt records target,say,reveal,read
+  unless ok
+    signals.zone = 'unverified'
+    say 'Public HTTPS unverified · resolve DNS first.' if live
+    return no
+  say 'DNS ready'
+  if live
+    forEvery name in target.names
+      reason = probe name,target.ip,target.marker,missing,target.health
+      if reason
+        signals.publicRoute = 'failed'
+        say "Public HTTPS #{name} down"
+        say reason
+        ok = no
+      otherwise
+        say "Public HTTPS #{name} responding"
+  ok
+
+share {inspect,lookup,visit}

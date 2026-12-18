@@ -1,0 +1,89 @@
+# Pair each authored step with its terminal capture or Remotion scene.
+# Match stable heading IDs and code blocks before inserting any markup.
+# A stale placement should fail the build rather than silently illustrating
+# a different chapter after the Markdown changes.
+grab fs from 'node:fs'
+scenes = JSON.parse fs.readFileSync('handbook/scenes.json','utf8')
+guides = JSON.parse fs.readFileSync('handbook/placements.json','utf8')
+terminals = JSON.parse fs.readFileSync('handbook/terminals.json','utf8')
+escape = (s) -> s.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;')
+
+# The poster is a complete diagram, even with playback disabled. Include
+# the labels in reading order for phones, screen readers and printing.
+plate = (name,base) ->
+  [tag,title,lesson,layout,items] = scenes[name]
+  src = base + 'media/plates/' + name
+  forEvery ext in ['.mp4','.png']
+    fs.accessSync 'handbook/media/plates/' + name + ext
+  lines = items.map ([icon,label,detail]) -> '<li><strong>' + escape(label) + '</strong> · ' + escape(detail) + '</li>'
+  """
+  <figure class="plate">
+    <video controls muted playsinline preload="none" width="1440" height="720" aria-label="#{escape title}" poster="#{src}.png" src="#{src}.mp4"></video>
+    <figcaption>
+      <div class="bar"><button type="button" hidden>▶ Play diagram</button><a href="#{src}.png" target="_blank" rel="noopener">Full size ↗</a></div>
+      <details><summary>Read the diagram</summary><strong>#{escape title}</strong><ol>#{lines.join('')}</ol>#{escape lesson}</details>
+    </figcaption>
+  </figure>
+  """
+
+# PNG headers supply the original aspect ratio before lazy images load.
+# This keeps the chapter under the reader's cursor after a deep link.
+shot = (name,caption,base) ->
+  src = 'media/shots/' + name + '.png'
+  png = fs.readFileSync 'handbook/' + src
+  {kind,text} = terminals[name]
+  summary = if kind is 'Command example' then 'Read the command' otherwise 'Read the terminal'
+  """
+  <figure class="terminal">
+    <a href="#{base}#{src}" target="_blank" rel="noopener">
+      <span class="bar"><small>#{kind}</small><span>Full size ↗</span></span>
+      <img src="#{base}#{src}" width="#{png.readUInt32BE(16)}" height="#{png.readUInt32BE(20)}" loading="lazy" alt="#{kind} in a new tab">
+    </a>
+    <figcaption>#{escape caption}
+      <details><summary>#{summary}</summary><pre>#{escape text}</pre></details>
+    </figcaption>
+  </figure>
+  """
+
+decorate = (file,body) ->
+  spec = guides[file]
+  return body unless spec
+  base = if file is 'README.md' then '' otherwise '../'
+  pending = make Set Object.keys(spec)
+  drawings = Array.from(spec['*'] orElse [])
+  # Older chapters contain box drawings and Mermaid. Preserve their source
+  # in a disclosure so readers can still inspect the original detail.
+  graph = (block,content) ->
+    return block unless /[─│►┌]|flowchart |^Before +LIVE|^planned →/.test content
+    panic make Error('Missing diagram in ' + file) unless drawings.length
+    pending.delete '*'
+    plate(drawings.shift()[1],base) + '<details class="original"><summary>Original diagram text</summary>' + block + '</details>'
+  section = (part) ->
+    id = part.match(/^<h[23] id="([^"]+)"/)?[1] orElse 'intro'
+    rules = spec[id] orElse []
+    pending.delete id
+    inserts = {}
+    forEvery [point,key,caption] in rules
+      if point is 'graph'
+        drawings.push [point,key]
+        continue
+      anchor = if point is 'lead' then (if part.includes('</p>') then 'p' otherwise 'end') otherwise point
+      fragment = if caption then shot(key,caption,base) otherwise plate(key,base)
+      inserts[anchor] = (inserts[anchor] orElse '') + fragment
+    take = (key) ->
+      snippet = inserts[key] orElse ''
+      delete inserts[key]
+      snippet
+    code = 0
+    block = (all,content) ->
+      return all + take('p') if all is '</p>'
+      code += 1
+      graph(all,content) + take(String(code))
+    result = part.replace(/<pre><code[^>]*>([\s\S]*?)<\/code><\/pre>|<\/p>/g,block) + take('end')
+    panic make Error('Missing step in ' + file + '#' + id) if Object.keys(inserts).length
+    result
+  output = body.split(/(?=<h[23] id=")/).map(section).join('')
+  panic make Error('Missing section in ' + file + ' ' + Array.from(pending).join(', ')) if pending.size or drawings.length
+  output
+
+share {decorate,plate}

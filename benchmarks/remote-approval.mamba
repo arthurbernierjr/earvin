@@ -1,0 +1,57 @@
+# Time the remote transition from an active Goat Cafe to its signed
+# successor. Run both complete implementations through their own pinned
+# HTTPS client, agent, receiver and private NGINX. A fresh store per run
+# separates approvals. The two files and PostgreSQL database stay fixed.
+# Exclude provisioning and initial activation. Retain stage and the total
+# so pushing work into upload cannot masquerade as a faster deployment.
+grab assert from 'node:assert/strict'
+grab fs from 'node:fs'
+grab {join, resolve} from 'node:path'
+grab {releases} from '../tests/acceptance/twins'
+grab {withStore, setup} from '../tests/acceptance/private'
+grab {summary, roundTo} from './series'
+grab {trial} from './remote'
+
+reference = process.env.EARVIN_REFERENCE
+assert.ok reference, 'Set EARVIN_REFERENCE to a trusted, compiled checkout'
+assert.notEqual fs.realpathSync(reference), fs.realpathSync(resolve('.'))
+previous = require(join(resolve(reference), 'benchmarks/remote.mamba')).trial
+versions = {previous, current: trial}
+
+# Check both the listener and activation record outside the stopwatch.
+# A successful HTTP reply on its own does not establish a good handoff.
+measure = (a, b) ->
+  waitForIt withStore (env) ->
+    waitForIt setup a.release, env
+    trials = []
+    run = (version) ->
+      record = (session) ->
+        started = performance.now()
+        waitForIt session.stage b.release
+        began = performance.now()
+        result = waitForIt session.promote b.release.digest
+        ended = performance.now()
+        assert.equal result.observed, b.release.digest
+        assert.equal (waitForIt session.diagnose()).serving, b.release.digest
+        assert.deepEqual _.pluck((waitForIt session.releases()).events, 'action'), ['promote', 'promote']
+        trials.push
+          version: version
+          stage: roundTo(began - started)
+          approval: roundTo(ended - began)
+          total: roundTo(ended - started)
+      waitForIt versions[version] env, a, b, record
+    forEvery slot in [0...16]
+      version = if slot % 4 in [0,3] then 'previous' otherwise 'current'
+      waitForIt run version
+    report = {trials}
+    forEvery version in ['previous','current']
+      rows = trials.filter (row) -> row.version is version
+      assert.equal rows.length, 8
+      report[version] = {}
+      forEvery field in ['stage','approval','total']
+        report[version][field] = summary _.pluck(rows, field)
+      present version, report[version]
+    fs.mkdirSync 'artifacts/phase-16', recursive: yes
+    fs.writeFileSync 'artifacts/phase-16/remote-approval.json', JSON.stringify(report, nothing, 2) + '\n'
+
+waitForIt releases measure

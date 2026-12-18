@@ -1,0 +1,7 @@
+# Only the child CLI used by the offline tests loads this file. Point
+# resolver traffic at a closed test socket instead of the system resolver.
+# Load before the domain command so its DNS checks fail consistently.
+# setServers affects subsequent resolver calls throughout this process.
+# Keep the preload out of the test coordinator and live HTTPS checks.
+grab dns from 'node:dns/promises'
+dns.setServers ['127.0.0.1:1']

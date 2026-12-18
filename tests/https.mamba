@@ -1,0 +1,53 @@
+# Build outside the network namespace. Bring signed archives, public
+# verification keys and reports into the test. Keep DNS and ACME local.
+# Select Cafe, Todo or both, prepare the matching bundles, then pass the
+# original network namespace ID and Bubblewrap arguments to network.mamba.
+# A temporary resolver points at the fixture DNS server. HOME and TMPDIR
+# share the disposable workspace, while artifacts/https survives cleanup.
+grab fs from 'node:fs'
+grab {join, resolve} from 'node:path'
+grab {homedir, tmpdir} from 'node:os'
+grab {execFileSync} from 'node:child_process'
+require './acceptance/runtime'
+
+work = fs.mkdtempSync join(tmpdir(), 'earvin-tls-')
+shots = resolve 'artifacts/https'
+fs.mkdirSync shots, recursive: yes
+attempt
+  bundle = join work, 'bundle'
+  node = ['-r','mambascript/register']
+  build = if process.env.EARVIN_TODOS is 'yes' then ['tests/vm/todos.mamba',bundle] otherwise ['tests/vm/build.mamba',bundle,'https://cafe.earvin.test']
+  execFileSync process.execPath, node.concat(build), stdio: 'inherit'
+  # An explicitly selected trusted baseline is only used for paired benchmarks.
+  if process.env.EARVIN_BENCH_HTTPS is 'yes' and process.env.EARVIN_REFERENCE
+    reference = resolve process.env.EARVIN_REFERENCE
+    unless process.env.EARVIN_SHARED is 'yes'
+      old = build.slice()
+      old[1] = join work,'reference'
+      execFileSync process.execPath, node.concat(old), {cwd:reference, stdio:'inherit'}
+  if process.env.EARVIN_SHARED is 'yes'
+    execFileSync process.execPath, node.concat(['tests/vm/todos.mamba',join(work,'board')]), stdio:'inherit'
+  dns = join work, 'resolv.conf'
+  fs.writeFileSync dns, "nameserver 127.0.0.1\noptions attempts:1 timeout:1\n"
+  args = ['--die-with-parent','--unshare-user','--unshare-pid','--ro-bind','/','/','--dev','/dev','--proc','/proc','--tmpfs','/dev/shm','--bind',work,work,'--bind',shots,shots,'--ro-bind',dns,fs.realpathSync('/etc/resolv.conf'),'--chdir',process.cwd()]
+  env =
+    HOME: work
+    TMPDIR: work
+    PATH: process.env.PATH
+    LANG: 'C.UTF-8'
+    EARVIN_NGINX: process.env.EARVIN_NGINX orElse 'nginx'
+    EARVIN_CERTBOT: process.env.EARVIN_CERTBOT orElse 'certbot'
+    EARVIN_PEBBLE: process.env.EARVIN_PEBBLE orElse 'pebble'
+    EARVIN_CERTUTIL: process.env.EARVIN_CERTUTIL orElse 'certutil'
+    EARVIN_PG_BIN: process.env.EARVIN_PG_BIN
+    EARVIN_REFERENCE: reference
+    EARVIN_COMPARE_TODO: process.env.EARVIN_COMPARE_TODO
+    EARVIN_SHARED: process.env.EARVIN_SHARED
+    EARVIN_TODOS: process.env.EARVIN_TODOS
+    EARVIN_BENCH_HTTPS: process.env.EARVIN_BENCH_HTTPS
+    MAMBA_TYPECHECK: 'error'
+    PLAYWRIGHT_BROWSERS_PATH: process.env.PLAYWRIGHT_BROWSERS_PATH orElse join(homedir(),'.cache/ms-playwright')
+  outer = ['--user','--map-current-user','--net','--keep-caps',process.execPath,'-r','mambascript/register','tests/https/network.mamba',fs.readlinkSync('/proc/self/ns/net')]
+  execFileSync 'unshare', outer.concat(args).concat([process.execPath], node, ['tests/https/issuer.mamba']), {env, stdio: 'inherit'}
+regardless
+  fs.rmSync work, recursive: yes, force: yes

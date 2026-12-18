@@ -1,0 +1,236 @@
+# A project file may assign one literal object and share that same name.
+# readManifest checks the two statements in the raw syntax tree, then decode
+# walks the preset alongside the supplied members. This lets failures point
+# at an offending field without including an operator's input in the error.
+# When changing the preset, check the initializer in cli/template.txt and
+# the route rules in routes.mamba. Extra secret names declare versions only.
+#
+# Read earvin.mamba as data. Parsing is the only compiler operation allowed here.
+# Never import the manifest, compile its expressions or echo a literal in a diagnostic.
+grab {checkedRoutes} from './routes'
+
+
+# Keep the filename and source location even if the parser stops before a full AST.
+fail = (node, message) ->
+  line = node?.line orElse 1
+  column = node?.column orElse 1
+  panic make Error "earvin.mamba:#{line}:#{column}  #{message}"
+
+# A narrowly defined first preset makes every accepted field meaningful.
+# Constants describe the supported toolchain. Bounds are inclusive integers.
+shape =
+  name: /^[a-z][a-z0-9-]{0,62}$/
+  runtime: 'node@24'
+  build:
+    install: 'npm ci'
+    compile: 'npm run build'
+    test: 'npm test'
+    package: 'wardell-kofu'
+  service:
+    start: 'npm start'
+    port: 'auto'
+    live: '/_wardell/live'
+    ready: '/_wardell/ready'
+    smoke: 'npm run smoke'
+  routes:
+    pages: 'paths'
+    guarded: 'paths'
+    endpoints: 'paths'
+  production:
+    server: /^[a-z][a-z0-9-]{0,62}$/
+    origin: /^https:\/\/[a-z0-9.-]+$/
+    branch: /^[a-zA-Z0-9][a-zA-Z0-9._\/-]{0,120}$/
+    approval: 'manual'
+    environment:
+      NODE_ENV: 'production'
+      WARDELL_KOFU: 'yes'
+    secrets: 'bindings'
+  hosting:
+    aliases: 'paths'
+    nameservers: 'paths'
+    ufw: 'boolean'
+    access: /^(public|deploy-key)$/
+    repository: /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}$/
+    database: /^(local-postgres|external)$/
+    environment: /^(generated|\.env\.production)$/
+    exposure: /^(private|https)$/
+  rollout:
+    strategy: 'blue-green'
+    consecutivePasses: [1, 10]
+    deadlineSeconds: [1, 600]
+    drainSeconds: [1, 60]
+    keepReleases: [2, 50]
+    schema: /^[a-z][a-z0-9-]{0,62}$/
+
+# Guided Kofu + Wardell projects supply the destination. The app itself
+# supplies the name, versions, tests and service entry. Compact manifests
+# never change how the signed planner interprets a complete release policy.
+script = /^[a-zA-Z0-9][a-zA-Z0-9:_-]{0,79}$/
+assetPath = /^[a-zA-Z0-9_@-][a-zA-Z0-9_@.-]*(?:\/[a-zA-Z0-9_@-][a-zA-Z0-9_@.-]*)*$/
+healthPath = /^\/(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*(?:\/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*\/?)?$/
+nativeTarget =
+  uploads: 'boolean'
+  ufw: 'boolean'
+  recipe: /^[a-z][a-z0-9-]{0,62}$/
+  base: /^(node|static)$/
+  database: /^(postgres|external-postgres|sqlite|mongodb|none)$/
+  start: script
+  build: script
+  entry: assetPath
+  output: assetPath
+  health: healthPath
+  secrets: 'paths'
+  origin: shape.production.origin
+  repository: shape.hosting.repository
+  branch: shape.production.branch
+  access: shape.hosting.access
+  exposure: shape.hosting.exposure
+  aliases: 'paths'
+  nameservers: 'paths'
+
+# Read only names, never values. This preset uses one persistent store and two keys.
+bindings = (node) ->
+  unless node.className is 'ArrayInitialiser'
+    fail node, 'production.secrets must be an array of secret names'
+  names = []
+  forEvery entry in node.members
+    unless entry.className is 'String' and /^[A-Z][A-Z0-9_]{0,63}$/.test entry.data
+      fail entry, 'Expected a literal secret name'
+    if entry.data in names
+      fail entry, 'Duplicate secret name'
+    if entry.data in ['PORT', 'NODE_ENV', 'KOFU_ORIGIN', 'WARDELL_KOFU', 'SQLITE_FILE', 'MONGO_URI']
+      fail entry, 'Reserved or conflicting environment setting'
+    names.push entry.data
+  forEvery key in ['POSTGRES_URI', 'SECRET', 'KOFU_SESSION_KEY']
+    fail node, "Include #{key} in production.secrets" unless key in names
+  names
+
+# Validate a tree recursively against the schema, retaining each field's own location.
+decode = (node, rule, field) ->
+  if rule is 'boolean'
+    fail node, 'Use ufw: yes or ufw: no' unless node.className is 'Bool'
+    return node.data
+  if rule is 'paths'
+    fail node, 'Expected literal route list' unless node.className is 'ArrayInitialiser'
+    return node.members.map (part) ->
+      fail part, 'Expected literal route' unless part.className is 'String'
+      part.data
+  if rule is 'bindings'
+    return bindings node
+  if Array.isArray rule
+    [low, high] = rule
+    unless node.className is 'Int' and low <= node.data <= high
+      fail node, "#{field} must be an integer from #{low} to #{high}"
+    return node.data
+  if typeof rule is 'string'
+    unless node.className is 'String' and node.data is rule
+      fail node, "#{field} must be '#{rule}'"
+    return node.data
+  if rule instanceof RegExp
+    unless node.className is 'String' and rule.test node.data
+      fail node, "Invalid #{field}. Use a literal string in the supported format"
+    if field is 'production.origin'
+      attempt
+        url = make URL node.data
+      onFail issue
+        fail node, 'Use a valid https://hostname origin'
+      labels = url.hostname.split '.'
+      valid = (label) -> /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test label
+      unless url.origin is node.data and labels.length >= 2 and labels.every(valid) and url.hostname.length <= 253
+        fail node, 'Use a canonical HTTPS origin without credentials, paths or ports'
+    if field is 'production.branch' and /\.\.|\/\.|\/\/|[.\/]$|\.lock(\/|$)/.test node.data
+      fail node, 'Use a valid branch name'
+    return node.data
+  unless node.className is 'ObjectInitialiser'
+    fail node, "Expected literal fields for #{field or 'the application'}"
+  output = Object.create null
+  forEvery member in node.members
+    unless member.className is 'ObjectInitialiserMember' and member.key.className in ['Identifier', 'String']
+      fail member, 'Only literal keys are supported'
+    key = member.key.data
+    unless Object.hasOwn rule, key
+      fail member, "Unknown field in #{field or 'the application'}"
+    path = if field then "#{field}.#{key}" otherwise key
+    fail member, "Duplicate field #{path}" if Object.hasOwn output, key
+    output[key] = decode member.expression, rule[key], path
+  forEvery key in Object.keys rule
+    continue if rule is nativeTarget and key not in ['origin','repository']
+    continue if field is 'hosting' and key in ['aliases','nameservers','commit','ufw']
+    continue if rule.preset and key in ['build','output','entry','start','health','secrets']
+    continue if (rule is shape and key is 'hosting') or (rule is shape.hosting and key is 'access')
+    fail node, "Missing #{key} in #{field or 'the application'}" unless Object.hasOwn output, key
+  output
+
+# The only allowed top-level form is one binding and a matching default share.
+binding = (source) ->
+  if Buffer.byteLength(source) > 65536
+    fail null, 'Manifest exceeds 64 KiB'
+  attempt
+    # Monitoring and renewal share the CLI but never parse source text.
+    {parse} = require 'mambascript'
+    tree = parse source, optimise: no, raw: yes, typeCheck: 'off', parser: 'fast'
+  onFail issue
+    fail issue, 'Invalid MambaScript syntax. Check brackets and indentation'
+  statements = tree.body?.statements orElse []
+  [assign, published] = statements
+  unless assign?.className is 'AssignOp' and assign.assignee.className is 'Identifier'
+    fail assign, 'Assign the configuration to a name'
+  unless published?.className is 'Share' and not published.source and published.expression.className is 'Identifier' and published.expression.data is assign.assignee.data
+    fail published or assign, 'Share the same configuration name'
+  fail statements[2], 'Unexpected extra statement' if statements.length > 2
+  [assign.assignee.data,assign.expression,assign]
+
+# The two general presets share repository selection and web routing.
+# Start/build values are npm script names, never shell fragments. Paths
+# are restricted to ordinary project-relative segments before SSH use.
+guidedShape = (node) ->
+  schema =
+    preset: /^(static|node)$/
+    name: shape.name
+    production:
+      origin: shape.production.origin
+      branch: shape.production.branch
+    hosting:
+      aliases: 'paths'
+      nameservers: 'paths'
+      ufw: 'boolean'
+      access: shape.hosting.access
+      repository: shape.hosting.repository
+      commit: /^[a-f0-9]{40}$/
+      exposure: shape.hosting.exposure
+    build: script
+    output: assetPath
+    entry: assetPath
+    start: script
+    health: healthPath
+    secrets: 'paths'
+  config = decode node,schema,''
+  if config.preset is 'static'
+    if config.entry or config.start or config.health or config.secrets
+      fail node,'Static sites cannot configure a server or runtime secrets'
+    if config.build and not config.output
+      fail node,'Set output to the public build directory'
+  otherwise
+    if config.output or (config.entry and config.start)
+      fail node,'For Node, choose entry or start and omit output'
+    config.health = config.health or '/'
+    config.secrets = config.secrets or []
+  config
+
+# The preset belongs to the object. Changing the local variable's name
+# never changes which adapter runs. Signed releases retain their own schema.
+readManifest = (source,guided = no) ->
+  [name,expression,assign] = binding source
+  if guided and expression.className is 'ObjectInitialiser'
+    keys = expression.members.map (item) -> item.key?.data
+    return guidedShape expression if 'preset' in keys
+    if 'origin' in keys or 'recipe' in keys
+      return {destination:decode(expression,nativeTarget,'production')}
+  config = decode assign.expression, shape, ''
+  attempt
+    checkedRoutes config.routes
+  onFail issue
+    fail assign, issue.message
+  config
+
+share {readManifest,binding}

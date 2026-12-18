@@ -1,0 +1,15 @@
+# npm run build compiles the server and browser together so the action
+# identifiers that TodoList calls resolve to handlers in the same build.
+# Each run writes to a fresh directory. Rename the completed JSON pointer
+# into place last so a failed build leaves the previous selection intact.
+# app.mamba checks the build- prefix and six-character suffix on startup.
+grab {buildApp} from '@codecomeup/kofu/server/build'
+grab fs from 'node:fs'
+grab {join, basename} from 'node:path'
+
+parent = join __dirname, '.wardell'
+fs.mkdirSync parent, recursive: yes
+outdir = fs.mkdtempSync join(parent, 'build-')
+waitForIt buildApp {root: __dirname, outdir}
+fs.writeFileSync join(outdir, 'pointer'), JSON.stringify basename(outdir)
+fs.renameSync join(outdir, 'pointer'), join(parent, 'current.json')

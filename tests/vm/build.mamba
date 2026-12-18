@@ -1,0 +1,25 @@
+# Produce exactly the signed bytes exercised locally for the VM. Destroy
+# the disposable signer before exporting any fixture.
+# argv[2] names the output bundle. The HTTPS launcher can override the
+# signed cafe origin with argv[3]. Run the full Wardell journey on r042
+# and r044, then also export the intentionally unready r043. Each archive
+# travels with a matching JSON report and shares one verification key.
+grab fs from 'node:fs'
+grab {join} from 'node:path'
+grab {releases} from '../acceptance/twins'
+grab {withPrivate} from '../acceptance/private'
+grab {journey} from '../acceptance/contract'
+
+out = process.argv[2]
+fs.mkdirSync out, recursive: yes
+exerciseBuilds = (a, b, broken) ->
+  forEvery [label, build] in [['r042', a], ['r044', b], ['r043', broken]]
+    {release, report, destination} = build
+    if build isnt broken
+      exercise = ({origin}) -> journey origin, 'wardell'
+      waitForIt withPrivate exercise, destination, release
+    fs.copyFileSync release.publicKey, join(out, 'trusted.pem')
+    fs.copyFileSync release.archive, join(out, label + '.earvin')
+    fs.writeFileSync join(out, label + '.json'), JSON.stringify report
+    present label, report.digest
+waitForIt releases exerciseBuilds, yes, process.argv[3]

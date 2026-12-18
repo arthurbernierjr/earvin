@@ -1,0 +1,42 @@
+# descriptor translates a running traffic slot into checkpoint data. adopt
+# uses the saved worker stamp and extraction path to restore a limited handle
+# after restart. It cannot recreate the original IPC channel or stage new code.
+# matches ties a fresh proxy observation to both the specific activation and
+# the surviving worker. traffic.mamba separately authenticates stored bytes
+# before completing the interrupted operation.
+#
+# Durable records describe process ownership, never live Node objects.
+# Reconstruct only the stop and identity operations needed after approval.
+grab fs from 'node:fs'
+grab {directory, owner} from './ownership'
+
+# Store neither the private port nor credential values. The digest points
+# to a single immutable archive before and after activation.
+descriptor = (slot) ->
+  return nothing unless slot
+  {digest, fingerprint, metadata, action, generation, handle} = slot
+  {digest, fingerprint, metadata, action, generation, worker: handle.workerInfo}
+
+adopt = (slot) ->
+  return nothing unless slot
+  {worker, metadata} = slot
+  folder = directory worker.folder, 'candidate'
+  leader = owner worker.pid, worker.stamp
+  stop = ->
+    waitForIt leader.stop 'SIGTERM', performance.now() + metadata.drainSeconds * 1000 + 2000
+    fs.rmSync folder, recursive: yes, force: yes
+  slot.handle = {workerInfo: worker, stop}
+  slot
+
+# A matching digest alone cannot distinguish two activations of r042.
+# A dead process, recycled PID or missing readiness response stops recovery.
+matches = (slot, seen) ->
+  {pid, stamp} = slot.handle.workerInfo
+  owner(pid, stamp).alive() and seen?.digest is slot.digest and seen.generation is slot.generation
+
+# A crash during extraction has no leased process. Remove its partial tree
+# only after validating the private directory name from the checkpoint.
+abandon = (folder) ->
+  fs.rmSync directory(folder, 'candidate'), recursive: yes, force: yes
+
+share {descriptor, adopt, matches, abandon}

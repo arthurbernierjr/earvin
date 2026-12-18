@@ -1,0 +1,172 @@
+# client.mamba mounts this route tree after restoring the browser's user.
+# main.mamba also imports Shell but serves placeholders for private pages.
+# The guards choose a page, while Wardell verifies each protected API call.
+#
+# The order loader returns menu data and primes a separate cart query.
+# Quantity changes update that query. Checkout invalidates cart, history
+# and route data before navigation. If a response is lost, ask the customer
+# to check the saved order before another attempt. Clear cached data when
+# the active customer changes so a shared browser cannot reuse old receipts.
+
+grab {Komponent, Link, Outlet} from '@codecomeup/kofu/core'
+grab {route, redirect} from '@codecomeup/kofu/router'
+grab {main, header, aside, div, h1, p, button, ul, li, span} from '@codecomeup/kofu/view'
+grab {getUser, logOut} from '../utilities/users-service'
+grab {getAll} from '../utilities/items-api'
+grab * as orders from '../utilities/orders-api'
+shell = {"App":"App"}
+newPage = {"NewOrderPage":"NewOrderPage"}
+historyPage = {"OrderHistoryPage":"OrderHistoryPage","aside":"aside"}
+categories = {"CategoryList":"CategoryList","active":"active"}
+menu = {"MenuList":"MenuList"}
+dish = {"MenuListItem":"MenuListItem","emoji":"emoji","name":"name","buy":"buy"}
+userBox = {"UserLogOut":"UserLogOut","email":"email"}
+grab {Auth, logo} from './Auth'
+grab {detail, receipts, message} from './Order'
+
+# Clear cached orders and reload before another customer can use this browser.
+account = (props) ->
+  user = props.store.get().user
+  logout = ->
+    logOut()
+    props.queries.clear()
+    location.replace '/'
+  div {className: userBox.UserLogOut}, ->
+    div user.name
+    div {className: userBox.email}, user.email
+    button '.btn-sm', {onclick: logout}, 'LOG OUT'
+
+# Serialize edits from this tab and ask the customer to check history after an uncertain checkout.
+blueprint NewOrder inheritsFrom Komponent
+  state: -> {busy: no, error: ''}
+
+  update: (task) =>
+    if @state.busy or @state.error
+      return
+    @setState {busy: yes}
+    attempt
+      waitForIt @props.queries.mutate ['cart'], task
+      @props.queries.invalidate ['route']
+    onFail error
+      @setState error: 'Check the saved order before trying again.'
+    regardless
+      @setState {busy: no}
+
+  change: (id, qty :: Int) =>
+    @update -> orders.setItemQtyInCart id, qty
+
+  checkout: =>
+    if @state.busy or @state.error
+      return
+    @setState {busy: yes}
+    attempt
+      waitForIt orders.checkout()
+      @props.queries.invalidate ['cart']
+      @props.queries.invalidate ['history']
+      @props.queries.invalidate ['route']
+      waitForIt @props.router.navigate {name: 'history'}
+    onFail error
+      @setState {busy: no, error: 'Check your previous orders before trying again.'}
+
+  category: (name) =>
+    active = name is (@props.store.get().selected or @props.data.names[0])
+    choose = => @props.store.set (previous) -> Object.assign {}, previous, {selected: name}
+    li {key: name, className: if active then categories.active otherwise ''}, ->
+      button {type: 'button', 'aria-pressed': active, onclick: choose}, name
+
+  item: (food) =>
+    add = => @update -> orders.addItemToCart food._id
+    div {key: food._id, className: dish.MenuListItem}, =>
+      div {className: dish.emoji + ' flex-ctr-ctr'}, food.emoji
+      div {className: dish.name}, food.name
+      div {className: dish.buy}, =>
+        span "$#{food.price.toFixed 2}"
+        button '.btn-sm', {onclick: add, disabled: @state.busy}, 'ADD'
+
+  present: ->
+    {names, items} = @props.data
+    selected = @props.store.get().selected or names[0]
+    main {className: newPage.NewOrderPage}, =>
+      header '.page-heading', ->
+        h1 'Made to order.'
+        p 'Good food. Great company.'
+      aside =>
+        logo()
+        ul {className: categories.CategoryList}, =>
+          @category name forEvery name in names
+        Link @props.router, {name: 'history'}, 'PREVIOUS ORDERS', {className: 'button btn-sm'}
+        account @props
+      div {className: menu.MenuList}, =>
+        message @state.error
+        @item food forEvery food in items when food.category.name is selected
+      detail @props.queries.peek(['cart']), @change, @checkout, @state.busy
+
+# Deep links select a specific receipt. The unqualified history route shows the newest first.
+blueprint History inheritsFrom Komponent
+  select: (order) =>
+    @props.router.navigate {name: 'receipt', params: {id: order._id}}
+
+  present: ->
+    all = @props.data
+    current = (item) => item._id is @props.params.id
+    selected = if @props.params.id then _.find(all, current) otherwise all[0]
+    main {className: historyPage.OrderHistoryPage}, =>
+      header '.page-heading', ->
+        h1 'Your usual. And more.'
+        p 'The order archive'
+      aside {className: historyPage.aside}, =>
+        logo()
+        Link @props.router, {name: 'order'}, 'NEW ORDER', {className: 'button btn-sm'}
+        account @props
+      receipts all, selected, @select
+      detail selected
+
+# Invalidate the current tab when another tab signs in or out.
+blueprint Shell inheritsFrom Komponent
+  sessionChanged: (event) =>
+    if event.key is 'token' or event.key is nothing
+      @props.queries.clear()
+      location.replace '/'
+
+  komponentDidMount: -> window.addEventListener 'storage', @sessionChanged
+
+  komponentWillUnmount: -> window.removeEventListener 'storage', @sessionChanged
+
+  present: ->
+    main {className: shell.App}, => Outlet @props
+
+# Keep the shared menu longer than a cart that another tab might change.
+loadMenu = (input, context, scope) ->
+  {queries} = scope
+  items = waitForIt queries.fetch ['menu'], getAll, {staleTime: 60000}
+  waitForIt queries.fetch ['cart'], orders.getCart, {staleTime: 5000}
+  nameOf = (item) -> item.category.name
+  names = _.uniq _.map items, nameOf
+  {items, names}
+
+loadHistory = (input, context, scope) ->
+  scope.queries.fetch ['history'], orders.getOrderHistory, {staleTime: 10000}
+
+# This guard controls navigation. Wardell separately verifies the token on every protected request.
+signedIn = (scope) ->
+  unless getUser()
+    scope.queries.clear()
+    scope.store.set {user: nothing, selected: ''}
+    redirect '/'
+  yes
+
+guest = ->
+  if getUser()
+    redirect '/orders/new'
+  yes
+
+routes = [
+  route '/', Shell, [
+    route '', Auth, {beforeLoad: guest}
+    route 'orders', History, {name: 'history', beforeLoad: signedIn, loader: loadHistory}
+    route 'orders/new', NewOrder, {name: 'order', beforeLoad: signedIn, loader: loadMenu}
+    route 'orders/:id', History, {name: 'receipt', params: {id: String}, beforeLoad: signedIn, loader: loadHistory}
+  ]
+]
+
+share {routes, Shell}

@@ -1,0 +1,80 @@
+# Measure the real client, TLS handshake, signed archive upload, Unix
+# receiver, private workers and NGINX. Loopback excludes WAN latency.
+# trial creates an agent and scoped receiver, enrolls a temporary profile
+# and checks idle preflight on both normal and fresh connections. Activate
+# the first release before handing a remote adapter to the baseline switch
+# workload so the same approval and rollback checks run on both transports.
+grab fs from 'node:fs'
+grab assert from 'node:assert/strict'
+grab {execFileSync} from 'node:child_process'
+grab {once} from 'node:events'
+grab {join} from 'node:path'
+grab {tmpdir} from 'node:os'
+grab {performance} from 'node:perf_hooks'
+grab {agent, access, enroll, remote} from '../dist/engine/remote'
+grab {receiver} from '../dist/engine/receiver'
+grab {choosePort} from '../tests/acceptance/runtime'
+
+# Issue a separate short-lived invitation for each clean release store.
+# Exclude host provisioning and certificate creation from enrollment.
+trial = (env, a, b, run) ->
+  dir = fs.mkdtempSync join(tmpdir(), 'earvin-bench-')
+  socket = join dir, 'receiver.sock'
+  file = join dir, 'invite'
+  profile = join dir, 'profile'
+  call = (name, args = []) -> remote profile, name, args
+  port = Number waitForIt choosePort()
+  {application, candidate} = a.report.provenance
+  scope = {application, site: candidate.origin}
+  options = {scope, versions: -> candidate.versions}
+  close = (server) ->
+    closed = once server, 'close'
+    server.close()
+    waitForIt closed
+  attempt
+    execFileSync 'openssl', ['req','-x509','-newkey','rsa:2048','-nodes','-days','1','-subj','/CN=127.0.0.1','-addext','subjectAltName=IP:127.0.0.1','-keyout',join(dir,'host.key'),'-out',join(dir,'host.crt')], stdio: 'ignore'
+    worker = waitForIt receiver port, join(dir,'store'), a.release.publicKey, env, options
+    worker.server.listen socket
+    waitForIt once worker.server, 'listening'
+    endpoint = agent dir, socket
+    endpoint.listen 0, '127.0.0.1'
+    waitForIt once endpoint, 'listening'
+    grants = access dir
+    grants.invite 'https://127.0.0.1:' + endpoint.address().port, file
+    grants.close()
+    start = performance.now()
+    assert.ok (waitForIt enroll file, profile).paired
+    enrollMs = performance.now() - start
+    start = performance.now()
+    {origin, state} = waitForIt call 'preflight'
+    assert.equal state, 'idle'
+    preflightMs = performance.now() - start
+    # A separate CLI invocation has no open connection. Measure that path
+    # too, including reading the profile, parsing the pin and a new TLS socket.
+    start = performance.now()
+    fresh = waitForIt remote profile, 'preflight', [], yes
+    freshPreflightMs = performance.now() - start
+    assert.equal fresh.state, 'idle'
+    assert.equal fresh.origin, origin
+    # Reuse the same assertions and stopwatch boundaries as local traffic.
+    session =
+      origin: origin
+      stage: ({archive, fingerprint, digest}) -> call 'stage', [archive, fingerprint, digest, digest]
+      promote: (digest) -> call 'approve', [digest, digest]
+      plan: (digest) -> call 'rollback', [digest]
+      confirm: (approval) -> call 'confirm', [approval]
+      releases: -> call 'releases'
+      diagnose: -> call 'report'
+      trace: (id) -> call 'trace', [id]
+    waitForIt session.stage a.release
+    assert.equal (waitForIt session.promote a.release.digest).observed, a.release.digest
+    waitForIt run session
+    {enrollMs, preflightMs, freshPreflightMs}
+  regardless
+    waitForIt close endpoint if endpoint?.listening
+    if worker
+      waitForIt close worker.server if worker.server.listening
+      waitForIt worker.stop()
+    fs.rmSync dir, recursive: yes, force: yes
+
+share {trial}

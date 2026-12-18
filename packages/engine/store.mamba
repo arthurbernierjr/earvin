@@ -1,0 +1,116 @@
+# Before boot opens a listener, prepare hashes the factory's model definitions
+# and compares them with the signed layout when present. The hash also belongs
+# to the database identity, so even a release without a recorded fingerprint
+# must agree with the models used to initialize an existing database.
+#
+# Initialization requires an empty public schema and records the Wardell
+# registry plus a challenge authenticated with both runtime keys. Only the
+# original archive may seed empty tables. Serving requires a seeded marker, the
+# matching identity, proof and registry, then a successful Wardell connection.
+# Earvin takes a shared advisory lock for checks and an exclusive one for
+# setup. Wardell writes through another connection, so inspect interrupted
+# setup even if PostgreSQL rolled back Earvin's marker transaction.
+grab {createHash, createHmac, randomBytes} from 'node:crypto'
+
+# Include embedded model fields and references, even when the underlying
+# PostgreSQL column is just JSONB. Ignore method bodies and constructor identity.
+layout = (app) ->
+  normalize = (key, value) -> if typeof value is 'function' then value.name otherwise value
+  model = JSON.stringify app.models(), normalize
+  createHash('sha256').update(model).digest 'hex'
+
+# Use the same identity for seeding, admission, and offline backup inspection.
+identityOf = (application, schema, origin, versions, hash) ->
+  JSON.stringify [application, schema, origin, versions.POSTGRES_URI, versions.SECRET, versions.KOFU_SESSION_KEY, hash]
+
+# Use a random database challenge and both independent keys. Neither the
+# signing material nor the connection URI belongs in the database or logs.
+proof = (env, nonce, identity) ->
+  first = createHmac('sha256', env.SECRET).update(nonce).update(identity).digest()
+  createHmac('sha256', env.KOFU_SESSION_KEY).update(first).digest 'hex'
+
+# Snapshot the Wardell registry before a later connect can create tables.
+# Wardell will additionally recalculate physical column and index hashes.
+registry = (client) ->
+  sql = """
+    SELECT name, signature, physical, to_regclass(format('public.%I', name)) IS NOT NULL AS present
+    FROM public._wardell_schema ORDER BY name COLLATE "C"
+  """
+  {rows} = waitForIt client.query sql
+  JSON.stringify rows
+
+# Only initialize an empty public schema. A crash between app.connect and
+# the Earvin commit leaves an unclaimed database requiring operator review.
+initialize = (client, app, identity, env, digest) ->
+  found = waitForIt client.query "SELECT 1 FROM pg_catalog.pg_class WHERE relnamespace = 'public'::regnamespace LIMIT 1"
+  return 'occupied' if found.rowCount
+  waitForIt app.connect()
+  tables = waitForIt registry client
+  challenge = randomBytes(32).toString 'hex'
+  waitForIt client.query """
+    CREATE TABLE public.earvin_state (
+      singleton boolean PRIMARY KEY CHECK (singleton),
+      identity text NOT NULL, challenge text NOT NULL, proof text NOT NULL,
+      inventory text NOT NULL, initializer text NOT NULL, seeded boolean NOT NULL
+    )
+  """
+  values = [identity, challenge, proof(env, challenge, identity), tables, digest]
+  waitForIt client.query 'INSERT INTO public.earvin_state VALUES (true, $1, $2, $3, $4, $5, false)', values
+  'initialized'
+
+# The seed has its own approval and must belong to the initializing release.
+# Never overwrite existing application data, including after an interrupted setup.
+populate = (client, app, row, digest) ->
+  return 'seededAlready' if row.seeded
+  return 'differentRelease' unless row.initializer is digest
+  # The registry has already matched the initialized inventory byte for
+  # byte. Let PostgreSQL quote each table name, including mixed case.
+  tables = waitForIt client.query "SELECT format('SELECT 1 FROM public.%I LIMIT 1', name) AS probe FROM public._wardell_schema"
+  forEvery table in tables.rows
+    used = waitForIt client.query table.probe
+    return 'occupied' if used.rowCount
+  waitForIt app.runSeed()
+  waitForIt client.query 'UPDATE public.earvin_state SET seeded = true WHERE singleton'
+  'seeded'
+
+# Compare the actual key pair as well as the declared versions. Only allow
+# the same public origin and model contract to serve an initialized store.
+inspect = (client, app, identity, env, task) ->
+  check = waitForIt client.query "SELECT to_regclass('public.earvin_state') AS marker"
+  return 'uninitialized' unless check.rows[0].marker
+  record = waitForIt client.query 'SELECT * FROM public.earvin_state WHERE singleton'
+  row = record.rows[0]
+  return 'contract' unless row and row.identity is identity
+  return 'keys' unless row.proof is proof env, row.challenge, identity
+  return 'drift' unless row.inventory is waitForIt registry client
+  return populate client, app, row, task.digest if task.mode is 'seed'
+  return 'unseeded' unless row.seeded
+  waitForIt app.connect()
+  'compatible'
+
+# Hold a transaction lock across first boot and seeding. Concurrent readers
+# can both verify, while setup is exclusive. Closing the client rolls back
+# an unfinished marker transaction, even if the Wardell connection fails.
+prepare = (Client, app, env, task) ->
+  client = make Client connectionString: env.POSTGRES_URI, connectionTimeoutMillis: 4000, statement_timeout: 12000
+  attempt
+    waitForIt client.connect()
+    waitForIt client.query 'BEGIN'
+    waitForIt client.query "SET LOCAL search_path TO pg_catalog, public"
+    if task.mode is 'app'
+      waitForIt client.query 'SELECT pg_advisory_xact_lock_shared(192881, 14)'
+    otherwise
+      waitForIt client.query 'SELECT pg_advisory_xact_lock(192881, 14)'
+    hash = layout app
+    return 'contract' if task.layout? and hash isnt task.layout
+    identity = identityOf task.application,task.schema,task.origin,task.versions,hash
+    if task.mode is 'initialize'
+      outcome = waitForIt initialize client, app, identity, env, task.digest
+    otherwise
+      outcome = waitForIt inspect client, app, identity, env, task
+    waitForIt client.query 'COMMIT'
+    outcome
+  regardless
+    waitForIt client.end()
+
+share {prepare, proof, layout, identityOf}

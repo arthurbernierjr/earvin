@@ -1,0 +1,1022 @@
+{
+  "orders": [
+    "GOAT CAFE",
+    "Two releases share one order history",
+    "Ann’s receipt stays at $13.85 even when the menu price changes.",
+    "bridge",
+    [
+      [
+        "split",
+        "NGINX",
+        "Switch new requests"
+      ],
+      [
+        "app",
+        "New release",
+        "Accept orders"
+      ],
+      [
+        "clock",
+        "Old release",
+        "Finish checkout"
+      ],
+      [
+        "data",
+        "PostgreSQL",
+        "Keep the receipt"
+      ]
+    ]
+  ],
+  "host": [
+    "GUIDED DEPLOYMENT",
+    "What runs when your laptop is closed?",
+    "Only the top row needs your workstation. Visitors use the lower route.",
+    "lanes",
+    [
+      [
+        "cli",
+        "Earvin CLI",
+        "Read earvin.mamba"
+      ],
+      [
+        "lock",
+        "SSH",
+        "Verify the host"
+      ],
+      [
+        "hub",
+        "Ubuntu",
+        "Fetch, build and test"
+      ],
+      [
+        "web",
+        "Visitor",
+        "Request the site"
+      ],
+      [
+        "split",
+        "NGINX",
+        "Route by hostname"
+      ],
+      [
+        "app",
+        "Your site",
+        "Static files or PM2"
+      ]
+    ]
+  ],
+  "rollback": [
+    "GUIDED ROLLBACK",
+    "Switch traffic back to a working build",
+    "The build and its settings change. Shared data stays in place.",
+    "snake",
+    [
+      [
+        "app",
+        "Live · r3",
+        "Customers see r3"
+      ],
+      [
+        "cli",
+        "Review r2",
+        "Confirm the domain"
+      ],
+      [
+        "tick",
+        "Check r2",
+        "Test the old build"
+      ],
+      [
+        "split",
+        "NGINX",
+        "Reload the route"
+      ],
+      [
+        "app",
+        "Live · r2",
+        "Keep r3 as fallback"
+      ],
+      [
+        "web",
+        "Verify",
+        "Check public HTTPS"
+      ]
+    ]
+  ],
+  "shared": [
+    "SHARED HOST",
+    "Two hostnames, one Ubuntu server",
+    "Each hostname gets its own routing rule. Only NGINX faces visitors.",
+    "lanes",
+    [
+      [
+        "web",
+        "Café",
+        "cafe.example.com"
+      ],
+      [
+        "split",
+        "NGINX",
+        "Match the café host"
+      ],
+      [
+        "app",
+        "Café app",
+        "Private worker"
+      ],
+      [
+        "web",
+        "Orders",
+        "order.example.com"
+      ],
+      [
+        "split",
+        "Same NGINX",
+        "Match the order host"
+      ],
+      [
+        "app",
+        "Order app",
+        "Separate worker"
+      ]
+    ]
+  ],
+  "signed": [
+    "SIGNED RELEASES",
+    "How a signed release reaches a visitor",
+    "Only an approved build can receive customer traffic.",
+    "snake",
+    [
+      [
+        "file",
+        "Clean Git",
+        "Read the manifest"
+      ],
+      [
+        "tick",
+        "Plan",
+        "Review the fingerprint"
+      ],
+      [
+        "box",
+        "Build twice",
+        "Compare and sign"
+      ],
+      [
+        "lock",
+        "Receiver",
+        "Verify the archive"
+      ],
+      [
+        "pulse",
+        "Candidate",
+        "Run private checks"
+      ],
+      [
+        "split",
+        "Approval",
+        "Switch the route"
+      ]
+    ]
+  ],
+  "trust": [
+    "SIGNED RECEIVER",
+    "Keep control traffic private",
+    "The public route never gives a visitor access to the management API.",
+    "lanes",
+    [
+      [
+        "cli",
+        "Operator",
+        "Paired workstation"
+      ],
+      [
+        "lock",
+        "Private TLS",
+        "Pin the agent identity"
+      ],
+      [
+        "hub",
+        "Receiver",
+        "Check grant and plan"
+      ],
+      [
+        "web",
+        "Customer",
+        "Visit the public site"
+      ],
+      [
+        "split",
+        "HTTPS edge",
+        "Allow approved paths"
+      ],
+      [
+        "app",
+        "Live worker",
+        "Serve the request"
+      ]
+    ]
+  ],
+  "state": [
+    "DURABLE STATE",
+    "One database keeps the original quote",
+    "Two burgers at $5.95 and a $1.95 taco still total $13.85 after the update.",
+    "merge",
+    [
+      [
+        "app",
+        "Release 42",
+        "Open a cart"
+      ],
+      [
+        "app",
+        "Release 44",
+        "Read the same cart"
+      ],
+      [
+        "data",
+        "PostgreSQL",
+        "Orders and quotes"
+      ],
+      [
+        "order",
+        "Receipt",
+        "Preserve paid prices"
+      ]
+    ]
+  ],
+  "drain": [
+    "TRAFFIC SWITCH",
+    "An old request can still finish",
+    "Each HTML response points to the assets built for its own release.",
+    "bridge",
+    [
+      [
+        "split",
+        "NGINX",
+        "Reload after approval"
+      ],
+      [
+        "app",
+        "Release 44",
+        "Take new requests"
+      ],
+      [
+        "clock",
+        "Release 42",
+        "Finish work in flight"
+      ],
+      [
+        "data",
+        "Shared data",
+        "One order history"
+      ]
+    ]
+  ],
+  "timeline": [
+    "SIGNED ROLLBACK",
+    "The code changes twice. The order stays.",
+    "Release 43 failed before taking traffic. A rejected build never becomes live.",
+    "lanes",
+    [
+      [
+        "app",
+        "Release 42",
+        "First menu"
+      ],
+      [
+        "app",
+        "Release 44",
+        "New menu"
+      ],
+      [
+        "undo",
+        "Release 42",
+        "Code restored"
+      ],
+      [
+        "order",
+        "Cart",
+        "Save quoted prices"
+      ],
+      [
+        "data",
+        "Payment",
+        "Record $13.85"
+      ],
+      [
+        "order",
+        "Receipt",
+        "Still $13.85"
+      ]
+    ]
+  ],
+  "recovery": [
+    "INTERRUPTION RECOVERY",
+    "Find the serving release before retrying",
+    "An interrupted approval can already have moved traffic. Check first.",
+    "merge",
+    [
+      [
+        "file",
+        "Journal",
+        "Last saved operation"
+      ],
+      [
+        "pulse",
+        "Live probe",
+        "Which route answers?"
+      ],
+      [
+        "tick",
+        "Reconcile",
+        "Compare the evidence"
+      ],
+      [
+        "cli",
+        "Operator",
+        "Resume or investigate"
+      ]
+    ]
+  ],
+  "cert": [
+    "SIGNED HTTPS EDGE",
+    "Follow the certificate renewal",
+    "After renewal, check the certificate customers actually receive.",
+    "snake",
+    [
+      [
+        "clock",
+        "Timer",
+        "Run the renewal check"
+      ],
+      [
+        "web",
+        "DNS",
+        "Verify owner and IP"
+      ],
+      [
+        "lock",
+        "Certbot",
+        "Answer the challenge"
+      ],
+      [
+        "tick",
+        "Issuer",
+        "Issue the certificate"
+      ],
+      [
+        "split",
+        "NGINX",
+        "Check and reload"
+      ],
+      [
+        "pulse",
+        "TLS probe",
+        "Match the fingerprint"
+      ]
+    ]
+  ],
+  "batch": [
+    "MENU PERFORMANCE",
+    "A price edit separates two menu reads",
+    "A later request must see the updated menu after the edit commits.",
+    "lanes",
+    [
+      [
+        "web",
+        "Ann and Bob",
+        "Request the menu"
+      ],
+      [
+        "data",
+        "Snapshot A",
+        "One shared read"
+      ],
+      [
+        "app",
+        "Response A",
+        "Encode once for both"
+      ],
+      [
+        "clock",
+        "After the edit",
+        "Cal requests the menu"
+      ],
+      [
+        "data",
+        "Snapshot B",
+        "Read the new price"
+      ],
+      [
+        "app",
+        "Response B",
+        "Encode the new menu"
+      ]
+    ]
+  ],
+  "routes": [
+    "SIGNED APPLICATIONS",
+    "A new route needs two approvals",
+    "A path has to pass both the public edge and the active application policy.",
+    "lanes",
+    [
+      [
+        "file",
+        "Manifest",
+        "Declare allowed paths"
+      ],
+      [
+        "box",
+        "Release",
+        "Test and approve"
+      ],
+      [
+        "tick",
+        "Edge owner",
+        "Refresh public routes"
+      ],
+      [
+        "web",
+        "Visitor",
+        "Request a path"
+      ],
+      [
+        "lock",
+        "HTTPS edge",
+        "Check the allowlist"
+      ],
+      [
+        "split",
+        "Inner proxy",
+        "Check live routes"
+      ]
+    ]
+  ],
+  "tenants": [
+    "SIGNED HTTPS EDGE",
+    "Keep two applications separate",
+    "Reject the request if the TLS server name and HTTP host disagree.",
+    "fork",
+    [
+      [
+        "web",
+        "Visitor",
+        "HTTPS on port 443"
+      ],
+      [
+        "tick",
+        "NGINX",
+        "Match both names"
+      ],
+      [
+        "order",
+        "Café · 18080",
+        "Orders and receipts"
+      ],
+      [
+        "app",
+        "Todo · 18081",
+        "Private tasks"
+      ]
+    ]
+  ],
+  "backup": [
+    "DISASTER RECOVERY",
+    "Recover the software and its data together",
+    "Keep the recovery key separate. Restore into a new database before testing.",
+    "merge",
+    [
+      [
+        "box",
+        "Release",
+        "Verify the signature"
+      ],
+      [
+        "data",
+        "Database",
+        "Check and export"
+      ],
+      [
+        "lock",
+        "Encrypt",
+        "Seal both together"
+      ],
+      [
+        "tick",
+        "Verify",
+        "Test the recovery copy"
+      ]
+    ]
+  ],
+  "boot": [
+    "GUIDED DEPLOYMENT",
+    "How the app returns after a restart",
+    "Static files are served directly by NGINX. They need no PM2 worker.",
+    "lanes",
+    [
+      [
+        "tick",
+        "On deploy",
+        "Verify the new route"
+      ],
+      [
+        "cli",
+        "PM2 save",
+        "Store the app list"
+      ],
+      [
+        "file",
+        "Snapshot",
+        "Check saved paths"
+      ],
+      [
+        "hub",
+        "At boot",
+        "systemd starts PM2"
+      ],
+      [
+        "undo",
+        "Resurrect",
+        "Read the saved list"
+      ],
+      [
+        "app",
+        "Worker",
+        "Serve through NGINX"
+      ]
+    ]
+  ],
+  "ufw": [
+    "GUIDED DEPLOYMENT",
+    "Protect the way back into the server",
+    "On a new setup, a recovery timer stays armed until a fresh SSH login succeeds.",
+    "snake",
+    [
+      [
+        "file",
+        "Opt in",
+        "Set ufw to yes"
+      ],
+      [
+        "hub",
+        "Preflight",
+        "Inspect existing rules"
+      ],
+      [
+        "lock",
+        "Allow SSH",
+        "Keep TCP 22 open"
+      ],
+      [
+        "clock",
+        "Arm timer",
+        "Enable the firewall"
+      ],
+      [
+        "cli",
+        "Reconnect",
+        "Test a fresh login"
+      ],
+      [
+        "tick",
+        "Confirm",
+        "Cancel the timer"
+      ]
+    ]
+  ],
+  "dns": [
+    "GUIDED HTTPS",
+    "Where did the request stop?",
+    "Check each step in order. A healthy app can still have an unreachable domain.",
+    "snake",
+    [
+      [
+        "web",
+        "Registrar",
+        "Find the nameservers"
+      ],
+      [
+        "file",
+        "DNS zone",
+        "Check the A record"
+      ],
+      [
+        "hub",
+        "Server",
+        "Reach ports 80 and 443"
+      ],
+      [
+        "lock",
+        "Certificate",
+        "Match the hostname"
+      ],
+      [
+        "split",
+        "NGINX",
+        "Find the right site"
+      ],
+      [
+        "pulse",
+        "Readiness",
+        "Check the response"
+      ]
+    ]
+  ],
+  "candidate": [
+    "PRIVATE CANDIDATE",
+    "Ready means more than a running process",
+    "Any failed functional check stops the candidate before a customer can reach it.",
+    "snake",
+    [
+      [
+        "lock",
+        "Verify",
+        "Key, plan and digest"
+      ],
+      [
+        "box",
+        "Unpack",
+        "Private directory"
+      ],
+      [
+        "app",
+        "Start Wardell",
+        "Loopback listener"
+      ],
+      [
+        "pulse",
+        "Readiness",
+        "Three good probes"
+      ],
+      [
+        "file",
+        "Check assets",
+        "HTML, JS, CSS and 401"
+      ],
+      [
+        "tick",
+        "Smoke test",
+        "Recheck before use"
+      ]
+    ]
+  ],
+  "proof": [
+    "SIGNED RELEASES",
+    "Three checks identify the right release",
+    "Keep the public key, reviewed plan and archive digest in trusted records.",
+    "lanes",
+    [
+      [
+        "file",
+        "Source",
+        "Clean commit"
+      ],
+      [
+        "tick",
+        "Review plan",
+        "Pin the fingerprint"
+      ],
+      [
+        "box",
+        "Build twice",
+        "Compare the content"
+      ],
+      [
+        "key",
+        "Publisher",
+        "Check the signature"
+      ],
+      [
+        "file",
+        "Plan",
+        "Match the fingerprint"
+      ],
+      [
+        "tick",
+        "Archive",
+        "Compare SHA-256"
+      ]
+    ]
+  ],
+  "monitor": [
+    "SITE MONITORING",
+    "When one hostname stops responding",
+    "Check each hostname separately. A healthy café cannot prove Todo is working.",
+    "lanes",
+    [
+      [
+        "web",
+        "Café",
+        "Sample the route"
+      ],
+      [
+        "pulse",
+        "Responding",
+        "Check the live build"
+      ],
+      [
+        "tick",
+        "Healthy",
+        "Record the check"
+      ],
+      [
+        "web",
+        "Todo",
+        "Sample the route"
+      ],
+      [
+        "stop",
+        "No response",
+        "Record the incident"
+      ],
+      [
+        "clock",
+        "Next check",
+        "Verify recovery"
+      ]
+    ]
+  ],
+  "secrets": [
+    "RUNTIME SETTINGS",
+    "Where a secret goes during deployment",
+    "Only the key name belongs in Git. Keep values out of build logs and screenshots.",
+    "lanes",
+    [
+      [
+        "file",
+        "earvin.mamba",
+        "Declare key names"
+      ],
+      [
+        "box",
+        "Git commit",
+        "Publish the recipe"
+      ],
+      [
+        "tick",
+        "Review",
+        "Check required keys"
+      ],
+      [
+        "key",
+        "secrets.mamba",
+        "Ignored local file"
+      ],
+      [
+        "lock",
+        "SSH input",
+        "Transfer privately"
+      ],
+      [
+        "app",
+        "Node startup",
+        "Read the slot file"
+      ]
+    ]
+  ],
+  "storage": [
+    "GUIDED DEPLOYMENT",
+    "Keep data outside the build",
+    "Choose the database driver your application supports. Changing a field does not move data.",
+    "fork",
+    [
+      [
+        "app",
+        "Application",
+        "Read runtime settings"
+      ],
+      [
+        "data",
+        "Data store",
+        "Choose a driver"
+      ],
+      [
+        "hub",
+        "On this VM",
+        "SQLite or PostgreSQL"
+      ],
+      [
+        "lock",
+        "External",
+        "Supply a private URI"
+      ]
+    ]
+  ],
+  "reconnect": [
+    "SIGNED RELEASES",
+    "What to do when an approval goes quiet",
+    "Follow the original request ID. Never retry a switch just because the reply went missing.",
+    "fork",
+    [
+      [
+        "cli",
+        "Reconnect",
+        "Open the same store"
+      ],
+      [
+        "pulse",
+        "Inspect",
+        "Check trace and status"
+      ],
+      [
+        "tick",
+        "Confirmed",
+        "Verify the live digest"
+      ],
+      [
+        "clock",
+        "Uncertain",
+        "Reconcile before retry"
+      ]
+    ]
+  ],
+  "guided": [
+    "GUIDED MONITORING",
+    "Did the site fail or did SSH drop?",
+    "A missing server report can open an incident while visitors still get a response.",
+    "lanes",
+    [
+      [
+        "cli",
+        "Workstation",
+        "Request a report"
+      ],
+      [
+        "stop",
+        "SSH offline",
+        "No private result"
+      ],
+      [
+        "data",
+        "Local journal",
+        "Record the gap"
+      ],
+      [
+        "web",
+        "Same laptop",
+        "Resolve the domain"
+      ],
+      [
+        "lock",
+        "Public HTTPS",
+        "Check the route"
+      ],
+      [
+        "tick",
+        "Responding",
+        "Visitors can connect"
+      ]
+    ]
+  ],
+  "firstsite": [
+    "FIRST SITE",
+    "One Ubuntu VM, your choice of provider",
+    "The VM gets your public key. Your private SSH key stays on your computer.",
+    "snake",
+    [
+      [
+        "web",
+        "1   Domain",
+        "Choose the address"
+      ],
+      [
+        "key",
+        "2   SSH key",
+        "Create a pair locally"
+      ],
+      [
+        "hub",
+        "3   Ubuntu VM",
+        "Attach the public key"
+      ],
+      [
+        "split",
+        "4   DNS",
+        "Point each name here"
+      ],
+      [
+        "lock",
+        "5   Private Git?",
+        "Allow read access"
+      ],
+      [
+        "cli",
+        "6   Earvin",
+        "Deploy and check"
+      ]
+    ]
+  ],
+  "dnsnames": [
+    "DNS ROUTING",
+    "How does one address serve two apps?",
+    "DNS finds the VM. NGINX reads the hostname and selects a configured site.",
+    "fork",
+    [
+      [
+        "web",
+        "DNS records",
+        "@ and shop"
+      ],
+      [
+        "hub",
+        "One Ubuntu VM",
+        "NGINX on port 443"
+      ],
+      [
+        "file",
+        "example.com",
+        "Static site"
+      ],
+      [
+        "app",
+        "Node via PM2",
+        "shop.example.com"
+      ]
+    ]
+  ],
+  "recoverypoint": [
+    "DISASTER RECOVERY",
+    "Can you rebuild without the old VM?",
+    "Keep the key separate. Test the recovery before you need it.",
+    "merge",
+    [
+      [
+        "box",
+        "Encrypted copy",
+        "Code, settings, data"
+      ],
+      [
+        "key",
+        "Site key",
+        "Stored separately"
+      ],
+      [
+        "tick",
+        "Offline check",
+        "Rebuild and verify"
+      ],
+      [
+        "hub",
+        "Replacement",
+        "Restore and probe"
+      ]
+    ]
+  ],
+  "releaseflow": [
+    "GUIDED RELEASES",
+    "Test a build before it takes traffic",
+    "Stage once. Promote that exact build or discard it and keep the current route.",
+    "fork",
+    [
+      [
+        "app",
+        "Project",
+        "Version and notes"
+      ],
+      [
+        "tick",
+        "Private build",
+        "Readiness probe"
+      ],
+      [
+        "web",
+        "Promote",
+        "Route new traffic"
+      ],
+      [
+        "clock",
+        "Discard",
+        "Keep live build"
+      ]
+    ]
+  ],
+  "datapoint": [
+    "GUIDED RECOVERY",
+    "What comes back with an order?",
+    "Pause writes so an order, its receipt and the uploaded photo agree.",
+    "bridge",
+    [
+      [
+        "split",
+        "Live site",
+        "Commit and settings"
+      ],
+      [
+        "app",
+        "Uploads",
+        "Files in UPLOAD_DIR"
+      ],
+      [
+        "data",
+        "Database",
+        "Native dump"
+      ],
+      [
+        "tick",
+        "Local backup",
+        "Verify before save"
+      ]
+    ]
+  ]
+}

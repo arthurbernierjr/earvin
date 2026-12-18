@@ -1,0 +1,657 @@
+# Run the actual signed cafe. Faults are separately signed inside a disposable
+# directory. No test mutates the known-good release or uses operator secrets.
+# Start from one verified inventory and change selected files or policy in
+# each variant. Exercise database setup, private qualification and public
+# switching in order. Rejected workers must exit, while an uncertain NGINX
+# reload must preserve the evidence needed for reconciliation. Later cases
+# reopen the catalog and recheck rollback approvals against current state.
+grab {test, before, after} from 'node:test'
+grab assert from 'node:assert/strict'
+grab fs from 'node:fs'
+grab {join, resolve} from 'node:path'
+grab {tmpdir} from 'node:os'
+grab {fork, spawn, execFileSync} from 'node:child_process'
+grab {once} from 'node:events'
+grab {setTimeout: sleep} from 'node:timers/promises'
+grab {deliver, pair} from './portable'
+grab {withStore, setup} from './acceptance/private'
+grab {choosePort} from './acceptance/runtime'
+grab {startCandidate, settings, prepareStore} from '../dist/engine/candidate'
+grab {healthy, read} from '../dist/engine/probes'
+grab {journal, worker, signalGroup} from '../dist/engine/worker'
+grab {authenticate, encode, key, seal} from '../dist/engine/archive'
+grab {digest} from '../dist/engine/source'
+grab {advance} from '../dist/engine/lifecycle'
+
+folder = fs.mkdtempSync join(tmpdir(), 'earvin-faults-')
+cli = resolve __dirname, '../dist/cli/earvin.js'
+fixture = {}
+before ->
+  {release, report, destination} = deliver folder
+  {archive, publicKey, fingerprint} = release
+  {files, provenance} = authenticate fs.readFileSync(archive), key(publicKey, no), fingerprint, release.digest
+  Object.assign fixture, {release, report, destination, files, provenance}, pair(folder)
+after -> fs.rmSync folder, recursive: yes, force: yes
+
+# Keep the rest of the full release unchanged for each deliberate fault.
+variant = (patch = {}, seconds = 4, passes = 1, profile = {}) ->
+  meta = structuredClone fixture.provenance
+  meta.candidate.deadlineSeconds = seconds
+  meta.candidate.consecutivePasses = passes
+  Object.assign meta.candidate, profile
+  files = make Map fixture.files
+  forEvery [path, source] in Object.entries patch
+    files.set path, Buffer.from source
+  bytes = seal encode(files, meta), fixture.keys.privateKey
+  archive = join folder, 'test.earvin'
+  fs.writeFileSync archive, bytes
+  {archive, publicKey: fixture.trusted, fingerprint: meta.plan, digest: digest(bytes)}
+
+# Intercept only the specified response. Wardell still starts normally, opens
+# its actual database connection, and owns all the other request handlers.
+intercept = (fault) ->
+  source = fixture.files.get('app.mamba').toString()
+  block = """
+    forward = app.handler.handle.bind app.handler
+    hits = 0
+    app.handler.handle = (req, res, next) ->
+      #{fault}
+      forward req, res, next
+    app
+  """.replaceAll '\n', '\n  '
+  'app.mamba': source.replace '  app\n\nshare', "  #{block}\n\nshare"
+
+# A rejected handle must not retain an origin or a live worker.
+gone = (pid) ->
+  assert.ok Number.isInteger pid
+  assert.throws (-> process.kill pid, 0), {code: 'ESRCH'}
+
+reject = (input, env, match, options) ->
+  attempt
+    handle = waitForIt startCandidate input, env, options
+    waitForIt handle.stop()
+    assert.fail 'Unexpected ready candidate'
+  onFail issue
+    assert.match issue.message, match
+    assert.equal issue.report.state, 'rejected'
+    assert.equal issue.report.origin, missing
+    gone issue.report.pid
+    assert.throws (-> advance issue.report, 'approved', input.fingerprint), /Invalid release/
+    issue.report
+
+# Verify process environment boundaries and the signed startup policy.
+test 'Only a verified, policy-bearing release with independent credentials can start', ->
+  {release, provenance} = fixture
+  assert.equal provenance.candidate.consecutivePasses, 3
+  assert.equal provenance.candidate.deadlineSeconds, 45
+  assert.throws (-> settings nothing, {}, 0), /policy/
+  assert.throws (-> settings provenance.candidate, {}, 80), /port/
+  values = POSTGRES_URI: 'local', SECRET: 'one', KOFU_SESSION_KEY: 'one', EXTRA: 'ignored'
+  assert.throws (-> settings provenance.candidate, values, 0), /independent/
+  values.KOFU_SESSION_KEY = 'two'
+  assert.equal settings(provenance.candidate, values, 0).EXTRA, missing
+  waitForIt assert.rejects startCandidate(release, {}), /POSTGRES_URI/
+  # Even a trusted signature cannot authorize an absent or invalid route policy.
+  waitForIt assert.rejects startCandidate(variant({},4,1,{routes: nothing}), values), /route contract/
+  unsafe = {pages: ['/','/_wardell/live'], guarded: [], endpoints: []}
+  waitForIt assert.rejects startCandidate(variant({},4,1,{routes: unsafe}), values), /Invalid application route/
+  bad = Object.assign {}, release, {digest: '0'.repeat(64)}
+  waitForIt assert.rejects startCandidate(bad, values), /SHA-256/
+  waitForIt assert.rejects startCandidate(release, values, signal: AbortSignal.abort()), /aborted/
+
+# Keep a good cafe up while testing functional failures on neighboring ports.
+test 'Fail closed on a broken shell, missing or wrong assets, public menu and failing smoke', ->
+  waitForIt withStore (env) ->
+    waitForIt setup fixture.release, env
+    stable = waitForIt startCandidate fixture.release, env
+    {pid, origin, logs} = stable.status()
+    attempt
+      assert.match origin, /^http:\/\/127\.0\.0\.1:\d+$/
+      assert.equal stable.status().passes, 3
+      # The process already exists when SQLite reserves the signed bytes.
+      # A failed commit must leave no orphan or address the operator can use.
+      full = -> panic make Error 'Store full'
+      waitForIt reject fixture.release, env, /archive checkpoint/, {started:full}
+      assert.ok logs.some (entry) -> entry.role is 'app'
+      assert.ok logs.some (entry) -> entry.role is 'smoke'
+      cases = [
+        ["return res.end 'bad' if req.url is '/'", /Kofu page/]
+        ["return res.writeHead(200, {'Content-Type': 'text/html'}).end('no app') if req.url is '/'", /Kofu page/]
+        ["return res.writeHead(404).end() if req.url is '/orders/new'", /page .*orders/]
+        ["return res.writeHead(200).end('[]') if req.url is '/api/orders/history'", /authorization .*history/]
+        ["return res.writeHead(404).end() if req.url is '/client.css'", /client.css/]
+        ["return res.writeHead(200, {'Content-Type': 'text/javascript'}).end('wrong') if req.url is '/client.js'", /client.js/]
+        ["return res.writeHead(200).end('[]') if req.url is '/api/items'", /authorization .*items/]
+        ["return res.writeHead(302, {Location: '/'}).end() if req.url is '/api/items'", /authorization .*items/]
+      ]
+      forEvery [fault, stage] in cases
+        waitForIt reject variant(intercept(fault)), env, stage
+        assert.ok waitForIt healthy origin, 'ready', AbortSignal.timeout(900)
+      script = "console.error 'sensitive-output'\npanic make Error 'smoke error'\n"
+      report = waitForIt reject variant({'deploy/smoke.mamba': script}), env, /application smoke/
+      assert.ok report.logs.some (entry) -> entry.stream is 'stderr'
+      assert.doesNotMatch JSON.stringify(report), /sensitive-output|smoke error/
+      assert.equal stable.status().pid, pid
+      assert.ok waitForIt healthy origin, 'live', AbortSignal.timeout(800)
+      waitForIt assert.rejects read(origin + '/', AbortSignal.timeout(800), 200, /html/, 5), /too large/
+    regardless
+      stopping = stable.stop()
+      assert.equal stable.status().state, 'stopping'
+      waitForIt Promise.all [stopping, stable.stop()]
+      gone pid
+      assert.deepEqual stable.status(), state: 'stopped'
+
+# A real outage begins after the OS and Wardell have both confirmed the bind.
+test 'An unavailable PostgreSQL store breaks readiness while liveness stays up', ->
+  waitForIt withStore (env, outage) ->
+    waitForIt setup fixture.release, env
+    input = variant {}, 3, 8
+    port = Number waitForIt choosePort()
+    origin = "http://127.0.0.1:#{port}"
+    pending = reject input, env, /readiness.*deadline/, {port}
+    signal = AbortSignal.timeout 1500
+    until waitForIt healthy origin, 'live', signal
+      signal.throwIfAborted()
+      waitForIt sleep 30
+    waitForIt outage ->
+      assert.equal waitForIt healthy(origin, 'ready', AbortSignal.timeout(900)), no
+      assert.ok waitForIt healthy origin, 'live', AbortSignal.timeout(900)
+      result = waitForIt pending
+      assert.equal result.live, yes
+      assert.equal result.passes, 0
+    assert.equal waitForIt healthy(origin, 'live', AbortSignal.timeout(700)), no
+
+# A failed second reading cancels the first. Three new successes are needed.
+test 'Count only consecutive passes and recheck readiness after smoke', ->
+  waitForIt withStore (env) ->
+    waitForIt setup fixture.release, env
+    fault = "hits += 1 if req.url is '/_wardell/ready'\n  return res.writeHead(503).end() if hits is 2 and req.url is '/_wardell/ready'"
+    handle = waitForIt startCandidate variant(intercept(fault), 5, 3), env
+    attempt
+      assert.equal handle.status().attempts, 5
+      assert.equal handle.status().passes, 3
+    regardless
+      waitForIt handle.stop()
+    last = fault.replace 'hits is 2', 'hits is 3'
+    waitForIt reject variant(intercept(last)), env, /final readiness/
+
+# A hanging process cannot outlive its owner, including during the signed smoke.
+test 'Reap stalled startup, dead worker, lost liveness, cancelled startup and hung smoke', ->
+  waitForIt withStore (env) ->
+    waitForIt setup fixture.release, env
+    stalled = "process.on 'SIGTERM', -> nothing\nsetInterval (-> nothing), 1000\n"
+    stuckFactory = stalled + "share -> make Promise (resolve) -> nothing\n"
+    input = variant {'app.mamba': stuckFactory}, 1
+    waitForIt assert.rejects prepareStore(input, env, 'initialize', input.digest), /uncertain/
+    waitForIt reject input, env, /listener.*deadline/
+    abort = make AbortController()
+    pending = reject input, env, /cancelled/, signal: abort.signal
+    abort.abort()
+    waitForIt pending
+    waitForIt reject variant({'app.mamba': 'process.exit 1'}), env, /worker exited/
+    waitForIt reject variant({'app.mamba': 'process.send 0'}), env, /listener/
+    waitForIt reject variant(intercept("return res.writeHead(503).end() if req.url is '/_wardell/live'"), 1), env, /liveness.*deadline/
+    waitForIt reject variant({'deploy/smoke.mamba': stalled}, 2), env, /application smoke.*deadline/
+
+# Run the actual preload in an instrumented subprocess. This exercises its
+# refusal before bind and its parent-disconnect policy on a live socket.
+test 'Reject wildcard and alternate binds and stop when the owner disconnects', ->
+  child = fork join(__dirname, 'listen.mamba'), [],
+    execPath: process.execPath
+    execArgv: ['--require', resolve(__dirname, '../dist/engine/loopback.js'), '--require', 'mambascript/register']
+    env: Object.assign({}, process.env, {PORT: '0'})
+  exit = once child, 'exit'
+  attempt
+    [{listener: port}] = waitForIt once child, 'message', signal: AbortSignal.timeout 3000
+    assert.ok Number.isInteger port
+    child.disconnect()
+    assert.equal (waitForIt exit)[0], 1
+  regardless
+    child.kill()
+
+# Verify the CLI's foreground and single-check behavior with no secrets in argv.
+test 'CLI checks, drains on both stop signals and notices an unexpected exit', ->
+  waitForIt withStore (env) ->
+    {archive, publicKey, fingerprint, digest: checksum} = fixture.release
+    flags = ['candidate', '--archive', archive, '--public-key', publicKey, '--expect', fingerprint, '--digest', checksum]
+    options = env: Object.assign({}, process.env, env), encoding: 'utf8', timeout: 13000
+    configure = (mode, extra) ->
+      execFileSync process.execPath, [cli, "state-#{mode}"].concat(flags.slice(1), extra), options
+    assert.throws (-> configure 'init', []), /approve-init/
+    assert.throws (-> configure 'seed', ['--approve-init']), /Unknown/
+    assert.match configure('init', ['--approve-init']), /Store initialized/
+    assert.throws (-> configure 'seed', []), /approve-seed/
+    assert.equal JSON.parse(configure('seed', ['--approve-seed', '--json'])).state, 'seeded'
+    check = (extra) -> execFileSync process.execPath, [cli].concat(flags, ['--check'], extra), options
+    assert.match check([]), /Candidate stopped/
+    assert.equal JSON.parse(check(['--json'])).state, 'checked'
+    foreground = (signal, json) ->
+      args = [cli].concat flags
+      args.push '--json' if json
+      session = spawn process.execPath, args, options
+      closed = once session, 'exit'
+      attempt
+        [chunk] = waitForIt once session.stdout, 'data', signal: AbortSignal.timeout 9000
+        if json
+          report = JSON.parse chunk
+          assert.equal report.state, 'ready'
+          assert.equal report.digest, checksum
+          assert.ok not chunk.includes env.SECRET
+        otherwise
+          assert.match chunk.toString(), /Private candidate ready/
+        if signal
+          session.kill signal
+          assert.equal (waitForIt closed)[0], 0
+        otherwise
+          process.kill report.pid, 'SIGKILL'
+          assert.equal (waitForIt closed)[0], 1
+        gone report.pid if json
+      regardless
+        session.kill()
+    waitForIt foreground 'SIGTERM', yes
+    waitForIt foreground 'SIGINT', no
+    waitForIt foreground nothing, yes
+
+# Startup errors and noisy child output must stay bounded and anonymous.
+test 'Bound output and clean up a failed spawn without signaling other groups', ->
+  log = journal()
+  forEvery index in [0...100]
+    log.record 'app', 'stderr', Buffer.from 'never expose'
+  assert.equal log.snapshot().length, 64
+  assert.doesNotMatch JSON.stringify(log.snapshot()), /never expose/
+  assert.throws (-> signalGroup NaN, 'SIGTERM'), /pid/
+  bad = worker join(folder, 'does-not-exist'), 'app', {}, log
+  assert.equal waitForIt bad.done, -1
+  assert.equal waitForIt bad.stop(), -1
+
+# Direct SQL assertions use the same isolated socket as the HTTP workers.
+# Only known test strings reach these statements. Always release the lease.
+query = (env, text) ->
+  {Client} = require join(fixture.destination, 'node_modules/pg')
+  db = make Client connectionString: env.POSTGRES_URI
+  attempt
+    waitForIt db.connect()
+    (waitForIt db.query text).rows
+  regardless
+    waitForIt db.end()
+
+# No candidate may create an empty store, repeat a first-run command, or
+# confuse a second digest with the reviewed archive for the menu seed.
+test 'First boot requires separate approvals and serializes duplicate setup', ->
+  waitForIt withStore (env) ->
+    {release} = fixture
+    waitForIt assert.rejects prepareStore(release, env, 'initialize', 'wrong'), /Approve/
+    waitForIt assert.rejects prepareStore(release, env, 'upgrade', release.digest), /Approve/
+    waitForIt reject release, env, /state-init/
+    assert.deepEqual waitForIt query(env, "SELECT tablename FROM pg_tables WHERE schemaname='public'"), []
+    race = (mode, refusal) ->
+      run = -> prepareStore release, env, mode, release.digest
+      attempts = waitForIt Promise.allSettled [run(), run()]
+      assert.deepEqual _.pluck(attempts, 'status').sort(), ['fulfilled', 'rejected']
+      denial = _.find attempts, (entry) -> entry.status is 'rejected'
+      assert.match denial.reason.message, refusal
+    waitForIt race 'initialize', /not empty/
+    waitForIt reject release, env, /state-seed/
+    another = variant()
+    waitForIt assert.rejects prepareStore(another, env, 'seed', another.digest), /initializing release/
+    waitForIt race 'seed', /already seeded/
+    [row] = waitForIt query env, 'SELECT * FROM public.earvin_state'
+    assert.ok row.seeded
+    assert.ok not JSON.stringify(row).includes(value) forEvery value in Object.values env
+    waitForIt query env, 'UPDATE public.earvin_state SET seeded = false'
+    waitForIt assert.rejects prepareStore(release, env, 'seed', release.digest), /not empty/
+
+# The schema name is insufficient on its own. Exercise signed model changes,
+# secret drift, physical drift and loss of the underlying registry.
+test 'Reject incompatible shared state before binding without changing stored data', ->
+  waitForIt withStore (env) ->
+    {release} = fixture
+    waitForIt setup release, env
+    forEvery name in ['SECRET', 'KOFU_SESSION_KEY']
+      next = Object.assign {}, env
+      next[name] += 'changed'
+      waitForIt reject release, next, /keys changed/
+    patched = (changes) -> variant {}, 5, 1, changes
+    waitForIt assert.rejects startCandidate(patched(schema: nothing), env), /signed schema/
+    waitForIt assert.rejects startCandidate(patched(versions: nothing), env), /binding versions/
+    waitForIt assert.rejects startCandidate(patched(versions: {SECRET: 0}), env), /binding versions/
+    waitForIt reject patched(schema: 'cafe-v2'), env, /incompatible/
+    waitForIt reject patched(origin: 'https://unrelated.example'), env, /incompatible/
+    versions = Object.assign {}, fixture.provenance.candidate.versions, {SECRET: 2}
+    waitForIt reject patched({versions}), env, /incompatible/
+    altered = fixture.files.get('models/LineItem.mamba').toString().replace 'max: 99', 'max: 98'
+    waitForIt reject variant({'models/LineItem.mamba': altered}), env, /incompatible/
+    waitForIt query env, 'ALTER TABLE public."wardell_Item" ADD COLUMN surprise text'
+    waitForIt reject release, env, /physical schema/
+    waitForIt query env, 'DELETE FROM public._wardell_schema'
+    waitForIt reject release, env, /registry changed/
+    assert.deepEqual waitForIt query(env, 'SELECT * FROM public._wardell_schema'), []
+    waitForIt query env, 'DELETE FROM public.earvin_state'
+    waitForIt reject release, env, /incompatible/
+
+# Failure after the final insert must roll back all 29 records. The state
+# marker is still pending, so startup cannot mistake an empty menu for success.
+test 'Roll back a failed menu seed and keep the database unavailable', ->
+  waitForIt withStore (env) ->
+    seed = fixture.files.get('database/seed.mamba').toString()
+    fault = seed.replace "present 'Goat Cafe menu ready.'", "panic make Error 'late seed failure'"
+    input = variant {'database/seed.mamba': fault}, 8
+    waitForIt prepareStore input, env, 'initialize', input.digest
+    waitForIt assert.rejects prepareStore(input, env, 'seed', input.digest), /State setup refused/
+    forEvery name in ['Category', 'Item']
+      rows = waitForIt query env, 'SELECT * FROM public."wardell_' + name + '"'
+      assert.deepEqual rows, []
+    waitForIt reject input, env, /state-seed/
+
+# A proposed schema fails privately. The current worker keeps its listener
+# and registered account throughout the attempted startup.
+test 'A rejected schema leaves the existing version serving', ->
+  waitForIt withStore (env) ->
+    waitForIt setup fixture.release, env
+    stable = waitForIt startCandidate fixture.release, env
+    {origin} = stable.status()
+    {request} = require './acceptance/contract'
+    call = request origin
+    attempt
+      token = waitForIt call 'POST', '/api/users', 200, nothing, {name: 'Ann', email: 'ann@example.com', password: 'synthetic-password'}
+      initial = waitForIt call 'GET', '/api/orders/cart', 200, token
+      model = fixture.files.get('models/Item.mamba').toString()
+      changed = model.replace '@timestamps()', "@text 'unavailable'\n  @timestamps()"
+      waitForIt reject variant({'models/Item.mamba': changed}), env, /incompatible/
+      assert.deepEqual waitForIt call('GET', '/api/orders/cart', 200, token), initial
+      assert.equal (waitForIt call 'GET', '/api/items', 200, token).length, 22
+    regardless
+      waitForIt stable.stop()
+
+# Exercise a real loopback master over the same isolated PostgreSQL store.
+grab {traffic} from '../dist/engine/traffic'
+grab {observe, awaitChange} from '../dist/engine/nginx'
+
+# A valid candidate, invalid syntax and rejected candidates all use a common
+# ephemeral signing key. Never change the operator's NGINX configuration.
+test 'NGINX keeps serving the approved archive on failed qualification and invalid config', (t) ->
+  waitForIt withStore (env) ->
+    blue = variant()
+    waitForIt setup blue, env
+    session = traffic Number(waitForIt choosePort()), blue.publicKey, env
+    {origin} = session
+    attempt
+      assert.equal (waitForIt session.status()).observed, nothing
+      waitForIt assert.rejects session.discard(), /No staged/
+      waitForIt assert.rejects session.stage(variant({}, 5, 1, drainSeconds: 0)), /drain interval/
+      blue = variant()
+      pending = session.stage blue
+      waitForIt assert.rejects session.stage(blue), /busy/
+      waitForIt pending
+      waitForIt assert.rejects session.promote('wrong'), /exact staged/
+      assert.equal (waitForIt session.status()).staged, blue.digest
+      assert.equal (waitForIt session.promote blue.digest).observed, blue.digest
+      waitForIt assert.rejects session.stage(blue), /different/
+      assert.equal (waitForIt session.status()).observed, blue.digest
+      html = waitForIt (waitForIt fetch origin).text()
+      assert.ok html.includes "/_earvin/#{blue.digest}/client.js"
+      assert.ok html.includes "/_earvin/#{blue.digest}/client.css"
+      assert.equal (waitForIt fetch origin + '/_earvin/unknown/client.css').status, 404
+      forEvery [fault, stage] in [
+        ["return res.writeHead(503).end() if req.url is '/_wardell/ready'", /readiness.*deadline/]
+        ["return res.writeHead(200).end('[]') if req.url is '/api/items'", /authorization .*items/]
+      ]
+        waitForIt assert.rejects session.stage(variant(intercept(fault), 2)), stage
+        assert.equal (waitForIt session.status()).observed, blue.digest
+      green = variant {}, 6, 2
+      waitForIt session.stage green
+      # Introduce a real syntax error in the candidate config. Only the
+      # pending file is touched. nginx -t must fail before the rename.
+      write = fs.writeFileSync
+      corrupt = (path, data, options) ->
+        data += '\ninvalid_earvin_directive;\n' if path.endsWith '/pending.conf'
+        write path, data, options
+      patch = t.mock.method fs, 'writeFileSync', corrupt
+      attempt
+        waitForIt assert.rejects session.promote(green.digest), /configuration rejected/
+      regardless
+        patch.mock.restore()
+      assert.equal (waitForIt session.status()).observed, blue.digest
+      assert.equal (waitForIt fetch origin + "/_earvin/#{green.digest}/client.js").status, 404
+      waitForIt session.stage green
+      confirmed = waitForIt session.promote green.digest
+      assert.equal confirmed.observed, green.digest
+      blue = variant()
+      waitForIt assert.rejects session.stage(blue), /Use rollback/
+      decision = waitForIt session.plan blue.digest
+      assert.equal (waitForIt session.confirm decision.approval).observed, blue.digest
+      assert.equal (waitForIt fetch origin + "/_earvin/#{blue.digest}/client.js").status, 200
+    regardless
+      waitForIt session.stop()
+    assert.equal waitForIt observe(origin), nothing
+
+# A failed fresh check must not publish a listener. A lost confirmation
+# after a real reload must preserve both processes for operator inspection.
+test 'NGINX distinguishes preflight failure from an uncertain reload', ->
+  installed = process.env.EARVIN_NGINX
+  attempt
+    thanos process.env.EARVIN_NGINX
+    assert.throws (-> traffic 80, 'none', {}), /port/
+  regardless
+    process.env.EARVIN_NGINX = installed if installed
+  waitForIt assert.rejects awaitChange((-> no), 0), /confirm/
+  waitForIt withStore (env, outage) ->
+    # Simulate a listener which needs a second proxied readiness poll.
+    # The first poll must not be mistaken for a confirmed generation.
+    port = waitForIt choosePort()
+    delay = """
+      if req.url is '/_wardell/ready' and req.headers.host is '127.0.0.1:#{port}'
+        hits += 1
+        return res.writeHead(503).end('{}') if hits is 1
+    """
+    blue = variant intercept(delay.replaceAll '\n', '\n  ')
+    waitForIt setup blue, env
+    session = traffic Number(port), blue.publicKey, env
+    attempt
+      waitForIt session.stage blue
+      waitForIt outage ->
+        waitForIt assert.rejects session.promote(blue.digest), /lost readiness/
+      assert.equal (waitForIt session.status()).state, 'idle'
+      waitForIt session.stage blue
+      waitForIt session.promote blue.digest
+      # Diagnostics must observe the outage without forcing reconciliation.
+      before = session.releases().journal
+      waitForIt outage ->
+        sample = waitForIt session.diagnose()
+        assert.equal sample.health, 'unready'
+        assert.ok sample.live.passed
+        assert.equal sample.ready.passed, no
+        assert.equal sample.serving, nothing
+      assert.equal (waitForIt session.diagnose()).health, 'healthy'
+      assert.deepEqual session.releases().journal, before
+      fault = """
+        if req.url is '/_wardell/ready' and req.headers.host is '127.0.0.1:#{port}'
+          hits += 1
+          return res.writeHead(503).end('{}') if hits > 1
+      """
+      green = variant intercept(fault.replaceAll '\n', '\n  ')
+      waitForIt session.stage green
+      waitForIt assert.rejects session.promote(green.digest), /confirmed after drain/
+      status = waitForIt session.status()
+      assert.equal status.observed, nothing
+      assert.equal status.state, 'reconciling'
+      assert.match session.releases().recovery, /Inspect the live/
+      assert.deepEqual _.pluck(session.releases().retained, 'digest'), [blue.digest]
+      assert.equal status.staged, green.digest
+      diagnostic = waitForIt session.diagnose()
+      assert.equal diagnostic.health, 'reconciling'
+      assert.equal diagnostic.staged.digest, green.digest
+      assert.equal diagnostic.serving, nothing
+      assert.equal (waitForIt session.reconcile()).state, 'reconciling'
+      waitForIt assert.rejects session.discard(), /reconciliation/
+      assert.equal (waitForIt fetch session.origin).status, 200
+    regardless
+      waitForIt session.stop()
+    assert.equal (waitForIt session.status()).state, 'stopped'
+
+# Use the same line protocol that an operator would type. A bad command
+# must leave the console available for the next signed release.
+test 'traffic CLI stages, discards, approves and stops through stdin', ->
+  waitForIt withStore (env) ->
+    {release} = fixture
+    waitForIt setup release, env
+    stage = JSON.stringify release
+    launch = JSON.stringify Object.assign {}, release, {requestId: 'cafe-10'}
+    input = ['bad', 'status', stage, 'discard', launch, "approve #{release.digest}", 'status', 'releases', 'resume', 'rollback unknown', 'confirm stale', 'reconcile', 'report', 'trace cafe-10', 'stop', ''].join '\n'
+    args = [cli, 'traffic', '--port', waitForIt choosePort(), '--public-key', release.publicKey, '--store', join(folder, 'cli-store'), '--bindings', join(__dirname, 'acceptance/bindings.json')]
+    output = execFileSync process.execPath, args, {input, encoding: 'utf8', timeout: 30000, env: Object.assign({}, process.env, env)}
+    rows = output.trim().split('\n').map (line) -> JSON.parse line
+    assert.equal rows[1].ok, no
+    assert.deepEqual rows.slice(0, 8).map((row) -> row.state), ['idle', missing, 'idle', 'ready', 'idle', 'ready', 'active', 'active']
+    assert.equal rows[7].observed, release.digest
+    assert.equal rows[8].retained[0].digest, release.digest
+    assert.match rows[9].error, /idle/
+    assert.match rows[10].error, /retained/
+    assert.match rows[11].error, /token/
+    assert.equal rows[12].state, 'active'
+    assert.equal rows[13].serving, release.digest
+    assert.equal rows[14].phase, 'active'
+    assert.equal waitForIt observe(rows[7].origin), nothing
+
+# Independently send SIGTERM while Wardell is writing. NGINX normally
+# finishes draining first, so a short app timeout could otherwise go unnoticed.
+test 'Wardell honors the signed traffic grace beyond its five-second default', ->
+  waitForIt withStore (env) ->
+    fault = """
+      if req.url is '/slow'
+        res.write 'started'
+        return setTimeout (-> res.end ' finished'), 5700
+    """
+    input = variant intercept(fault.replaceAll '\n', '\n  ')
+    waitForIt setup input, env
+    handle = waitForIt startCandidate input, env
+    attempt
+      {origin, drainSeconds} = handle.status()
+      assert.equal drainSeconds, 30
+      reply = waitForIt fetch origin + '/slow', signal: AbortSignal.timeout 10000
+      stopped = handle.stop()
+      assert.equal waitForIt reply.text(), 'started finished'
+      assert.equal waitForIt stopped, 0
+    regardless
+      waitForIt handle.stop()
+
+# Exercise actual file permissions, locking, transactional failure and pruning.
+# These are catalog tests. The next test uses signed full cafe archives.
+grab {catalog} from '../dist/engine/retention'
+grab {DatabaseSync} from 'node:sqlite'
+
+test 'retention protects the two most recently active distinct artifacts and survives reopen', ->
+  directory = join folder, 'retention'
+  fs.mkdirSync directory
+  fs.chmodSync directory, 493
+  assert.throws (-> catalog directory), /private release directory/
+  fs.chmodSync directory, 448
+  file = join directory, 'releases.sqlite'
+  fs.symlinkSync fixture.release.archive, file
+  assert.throws (-> catalog directory), /regular release database/
+  fs.unlinkSync file
+  shelf = catalog directory
+  sample = (name, keepReleases) ->
+    digest: name, fingerprint: name, metadata: {keepReleases}, archive: Buffer.from(name)
+  attempt
+    assert.throws (-> catalog directory), /already open/
+    activate = (name, previous, limit) ->
+      item = sample name, limit
+      shelf.save {digest: name, phase: 'switching', generation: name, request: name}, item.archive
+      shelf.record 'promote', previous, item
+    activate 'a', nothing, 3
+    activate 'b', 'a', 3
+    activate 'c', 'b', 3
+    assert.deepEqual _.pluck(shelf.list(), 'pinned'), [yes, yes, no]
+    shelf.record 'rollback', 'c', sample('a', 2)
+    assert.deepEqual _.pluck(shelf.list(), 'digest'), ['a', 'c']
+    assert.throws (-> shelf.read 'b'), /retained/
+    assert.throws (-> shelf.incoming 'b'), /Missing/
+    assert.throws (-> shelf.record 'rollback', 'a', sample('b', 2)), /save the activation/
+    assert.throws (-> activate 'broken', 'a', 'invalid'), /save the activation/
+    assert.equal shelf.incoming('broken').toString(), 'broken'
+    shelf.clear()
+    assert.throws (-> shelf.incoming 'broken'), /Missing/
+    assert.equal shelf.events().length, 4
+    assert.equal shelf.read('c').archive.toString(), 'c'
+  regardless
+    shelf.close()
+  saved = catalog directory
+  attempt
+    assert.deepEqual _.pluck(saved.list(), 'digest'), ['a', 'c']
+    assert.equal saved.events()[3].previous, 'c'
+  regardless
+    saved.close()
+
+# Prove that version and schema changes between preview and approval are
+# checked before switching, and the previous active release stays reachable.
+test 'rollback never trusts stale approval, deleted bindings or an old schema', ->
+  waitForIt withStore (env) ->
+    store = join folder, 'approval-store'
+    live = structuredClone fixture.provenance.candidate.versions
+    versions = -> live
+    blue = variant()
+    waitForIt setup blue, env
+    port = Number waitForIt choosePort()
+    open = -> traffic port, blue.publicKey, env, undefined, {store, versions}
+    session = open()
+    attempt
+      assert.match session.releases().recovery, /No previous/
+      waitForIt assert.rejects session.plan(), /idle/
+      waitForIt assert.rejects session.plan(blue.digest), /running/
+      waitForIt assert.rejects session.stage(variant({}, 4, 1, keepReleases: 1)), /retention/
+      badRefs = Object.assign {}, live, {OTHER: 'invalid'}
+      waitForIt assert.rejects session.stage(variant({}, 4, 1, versions: badRefs)), /positive binding/
+      blue = variant()
+      waitForIt session.stage blue
+      waitForIt assert.rejects session.plan(), /Discard/
+      # The original file now describes another build. Rollback must own a copy.
+      green = variant {}, 6, 1
+      waitForIt session.promote blue.digest
+      waitForIt assert.rejects session.stage(variant({}, 4, 1, origin: 'https://another.example')), /separate release store/
+      green = variant {}, 6, 1
+      waitForIt session.stage green
+      waitForIt session.promote green.digest
+      waitForIt assert.rejects session.plan(green.digest), /different/
+      waitForIt assert.rejects session.plan('unknown'), /retained/
+      waitForIt assert.rejects session.plan(), /idle/
+      first = waitForIt session.plan blue.digest
+      assert.equal first.fromDigest, green.digest
+      assert.equal first.database, 'unchanged'
+      assert.equal first.metadata.schema, 'cafe-v1'
+      waitForIt assert.rejects session.confirm(blue.digest), /token/
+      waitForIt assert.rejects session.promote(blue.digest), /exact staged/
+      waitForIt session.discard()
+      second = waitForIt session.plan blue.digest
+      waitForIt assert.rejects session.confirm(first.approval), /token/
+      previous = live
+      live = nothing
+      waitForIt assert.rejects session.confirm(second.approval), /retired/
+      live = previous
+      second = waitForIt session.plan blue.digest
+      live.SECRET += 1
+      waitForIt assert.rejects session.confirm(second.approval), /retired/
+      waitForIt assert.rejects session.plan(blue.digest), /retired/
+      live.SECRET -= 1
+      review = waitForIt session.plan blue.digest
+      waitForIt query env, 'ALTER TABLE public."wardell_Item" ADD COLUMN changed text'
+      waitForIt assert.rejects session.confirm(review.approval), /physical schema/
+      waitForIt assert.rejects session.confirm(review.approval), /token/
+      assert.equal (waitForIt session.status()).observed, green.digest
+      assert.equal session.releases().events.length, 2
+      assert.match session.releases().recovery, /rollback/
+      waitForIt query env, 'ALTER TABLE public."wardell_Item" DROP COLUMN changed'
+    regardless
+      waitForIt session.stop()
+    # Corrupt a disposable copy at rest. A resume must reauthenticate before boot.
+    db = make DatabaseSync join(store, 'releases.sqlite')
+    db.exec 'UPDATE archives SET archive = zeroblob(64)'
+    db.close()
+    resumed = open()
+    attempt
+      assert.match resumed.releases().recovery, /resume/
+      waitForIt assert.rejects resumed.stage(blue), /Resume/
+      waitForIt assert.rejects resumed.plan(), /SHA-256/
+    regardless
+      waitForIt resumed.stop()
+      waitForIt resumed.stop()

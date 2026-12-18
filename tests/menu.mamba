@@ -1,0 +1,160 @@
+# Deterministic query counts protect the shared-worker path without using
+# throughput thresholds that vary with the host and disk.
+# Mock the two cafe models while exercising the real controller. A delayed
+# read separates requests that can share a batch from later arrivals.
+# Compare promise identity, response buffers and decoded menu fields to
+# catch cross-app reuse, stale prices and failures that poison later reads.
+grab {test} from 'node:test'
+grab assert from 'node:assert/strict'
+grab Category from '../spec/goat-cafe/models/Category.mamba'
+grab Item from '../spec/goat-cafe/models/Item.mamba'
+grab {index, sendMenu} from '../spec/goat-cafe/controllers/menu.mamba'
+
+# Hold the first query open across an edit. A new reader must start a fresh
+# query and a second cafe must never see the first cafe's data or errors.
+test 'batch only readers admitted before their cafe starts a menu query', (t) ->
+  first = Promise.withResolvers()
+  started = Promise.withResolvers()
+  dish = (cents) -> [{priceCents: cents, category: 'main'}]
+  plans = 0
+  reads = 0
+  query = (field) ->
+    assert.equal field, 'name'
+    reads += 1
+    if reads is 1
+      started.resolve()
+      return first.promise
+    panic make Error 'Menu offline' if reads is 4
+    dish 800
+  categoryReads = 0
+  t.mock.method Category, 'select', (fields...) ->
+    assert.ok 'sortOrder' in fields
+    all: ->
+      categoryReads += 1
+      [{_id: 'main', sortOrder: 1}]
+  t.mock.method Item, 'select', (fields...) ->
+    plans += 1
+    assert.ok 'category' in fields
+    assert.ok 'priceCents' in fields
+    ascending: query
+  cafe = request: {app: {}}
+  other = request: {app: {}}
+  pending = index cafe
+  assert.equal index(cafe), pending
+  waitForIt started.promise
+  assert.equal reads, 1
+  assert.equal categoryReads, 1
+  next = index cafe
+  separate = index other
+  assert.notEqual next, pending
+  assert.notEqual separate, next
+  assert.equal (waitForIt next)[0].price, 8
+  waitForIt separate
+  first.resolve dish 595
+  assert.equal (waitForIt pending)[0].price, 5.95
+  assert.equal reads, 3
+  failed = index cafe
+  assert.equal index(cafe), failed
+  waitForIt assert.rejects failed, /Menu offline/
+  assert.equal (waitForIt index cafe)[0].price, 8
+  assert.equal reads, 5
+  assert.equal plans, 2
+
+# Distinguish the incoming query order from the final display order.
+# A group reordering cannot hide a missing join or a later rank tie.
+test 'a warm menu reuses only matching rows and correct category order', (t) ->
+  app = {}
+  groups = [{_id:'h',sortOrder:2},{_id:'l',sortOrder:1}]
+  rows = [{_id:'1',name:'Pie',category:'h',priceCents:400},{_id:'2',name:'Tea',category:'l',priceCents:200}]
+  t.mock.method Item,'select', -> ascending: -> rows
+  t.mock.method Category,'select', -> all: -> groups
+  read = -> index {request:{app}}
+  first = waitForIt read()
+  assert.deepEqual _.pluck(first,'name'),['Tea','Pie']
+  assert.equal waitForIt read(),first
+  assert.ok Object.isFrozen(first[0].category)
+  groups[0].sortOrder = 1
+  assert.deepEqual _.pluck(waitForIt read(),'name'),['Pie','Tea']
+  rows.reverse()
+  assert.deepEqual _.pluck(waitForIt read(),'name'),['Tea','Pie']
+  groups.pop()
+  waitForIt assert.rejects read(), /category unavailable/
+  rows.shift()
+  assert.equal (waitForIt read()).length,1
+  assert.equal first[1].category.sortOrder,2
+
+# Same-turn HTTP readers share the encoded payload. A separate batch
+# must get new bytes, even when a prior response remains reachable.
+test 'concurrent menu readers serialize once and later batches see price and category edits', (t) ->
+  app = {}
+  cents = 595
+  name = 'Lunch'
+  orders = 0
+  read = ->
+    orders += 1
+    [{priceCents: cents, name: 'Burger', secret: 'omit', category: 1}]
+  t.mock.method Item, 'select', -> ascending: read
+  t.mock.method Category, 'select', -> all: -> [{_id: 1, name, sortOrder: 1, privateNote: 'omit'}]
+  responses = []
+  request = ->
+    headers = {}
+    response =
+      setHeader: (key, value) -> headers[key] = value
+      send: (body) ->
+        assert.equal headers['Content-Type'], 'application/json; charset=utf-8'
+        assert.equal headers['Cache-Control'], 'private, no-store'
+        responses.push body
+    sendMenu {request: {app}, response}
+  waitForIt Promise.all [request(), request()]
+  assert.equal orders, 1
+  assert.equal responses[0], responses[1]
+  assert.ok Buffer.isBuffer responses[0]
+  cents = 800
+  name = 'Dinner'
+  waitForIt request()
+  assert.equal orders, 2
+  assert.notEqual responses[0], responses[2]
+  assert.deepEqual JSON.parse(responses[0]), [{price: 5.95, name:'Burger', category: {_id:1, name:'Lunch', sortOrder:1}}]
+  assert.deepEqual JSON.parse(responses[2]), [{price: 8, name:'Burger', category: {_id:1, name:'Dinner', sortOrder:1}}]
+
+# A single mixed category list proves stable ordering across rank ties,
+# and a broken reference cannot turn into a partial successful response.
+test 'preserve name order within a rank and recover from missing categories', (t) ->
+  dishes = -> [{name:'A',category:'high'}, {name:'B',category:'low'}, {name:'C',category:'other'}]
+  groups = [{_id:'high',sortOrder:2},{_id:'other',sortOrder:1}]
+  t.mock.method Item, 'select', -> ascending: dishes
+  t.mock.method Category, 'select', -> all: -> groups
+  cafe = request: {app: {}}
+  waitForIt assert.rejects index(cafe), /category unavailable/
+  groups.push {_id:'low', sortOrder:1}
+  assert.deepEqual _.pluck(waitForIt index(cafe), 'name'), ['B','C','A']
+
+# Every batch reads the database. Only equal public projections may use
+# the same JSON bytes, even when a raw SQL edit didn't bump the revision.
+test 'Reuse encodings only after matching the complete current menu', (t) ->
+  dish = {_id:'a',name:'Pie',priceCents:500,emoji:'🥧',createdAt:'then',updatedAt:'today',__v:1}
+  group = {_id:'lunch',name:'Desserts',sortOrder:1,createdAt:'then',updatedAt:'today',__v:1}
+  reads = 0
+  t.mock.method Item,'select', ->
+    ascending: ->
+      reads += 1
+      [Object.assign({},dish,{category:group._id})]
+  t.mock.method Category,'select', -> all: -> [group]
+  cafe = {}
+  served = []
+  response = {setHeader:(-> nothing),send:((bytes) -> served.push bytes)}
+  request = (app = cafe) ->
+    waitForIt sendMenu {request:{app},response}
+    served.at -1
+  original = waitForIt request()
+  assert.equal waitForIt request(),original
+  assert.equal reads,2
+  assert.notEqual waitForIt request({}),original
+  forEvery row in [dish,group]
+    forEvery field in Object.keys row
+      before = waitForIt request()
+      row[field] = if typeof row[field] is 'number' then row[field] + 1 otherwise row[field] + '!'
+      after = waitForIt request()
+      assert.notDeepEqual JSON.parse(after),JSON.parse(before)
+      assert.equal waitForIt request(),after
+  assert.equal JSON.parse(original)[0].price,5

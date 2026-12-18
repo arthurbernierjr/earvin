@@ -1,0 +1,138 @@
+# Assemble the file map from three sources. application selects committed
+# server code, bundle gives Wardell's four generated outputs a repeatable
+# directory name, and dependencies walks a separate production install.
+# validate checks that map against the lockfile and signed package metadata
+# before encoding and again after decoding. Keep changes to commands paired
+# with materialize, which recreates the two executable links during extraction.
+#
+# The Wardell + Kofu preset knows exactly which files can travel. Both the
+# builder and the receiving machine enforce this contract before writing files.
+grab fs from 'node:fs'
+grab {join, dirname} from 'node:path'
+grab {digest, regular} from './source'
+
+pointer = '.wardell/current.json'
+assets = ['main.js', 'manifest.json', 'public/client.js', 'public/client.css']
+commands =
+  wardell: '@codecomeup/wardell/dist/wardell.js'
+  mamba: 'mambascript/bin/mamba'
+
+# Leave frontend source, tests, deployment settings and maps on the builder.
+application = (path) ->
+  /^(app\.mamba|package(-lock)?\.json|deploy\/smoke\.mamba|(controllers|database|models|routes|services|views)\/[\w/-]+\.mamba)$/.test path
+
+# Validate path segments before joining. This also rejects alternate separators,
+# absolute names, NUL, empty segments and collisions with the generated bin links.
+safeName = (path) ->
+  unless typeof path is 'string' and /^[\w@+./-]{1,512}$/.test(path) and not /(^|\/)(\.{0,2}|\.git|\.bin|\.env[^/]*|\.npmrc|[^/]*\.(pem|key|sqlite|log))($|\/)/i.test path
+    panic make Error 'Unsafe or private release path'
+  path
+
+# Fail closed on a bad pointer. Only four selected files leave the build area.
+selected = (bytes) ->
+  name = JSON.parse bytes
+  unless typeof name is 'string' and /^build-[a-zA-Z0-9]{6}$/.test name
+    panic make Error 'Invalid Wardell build pointer'
+  ".wardell/#{name}"
+
+# Use a stable six-character directory token accepted by Wardell. The full
+# signed digest, never this short token, identifies the release.
+bundle = (root, files) ->
+  read = (path) ->
+    if regular(root, path).size > 33554432
+      panic make Error 'Oversized Wardell build file'
+    fs.readFileSync join(root, path)
+  folder = selected read pointer
+  outputs = (read("#{folder}/#{path}") forEvery path in assets)
+  name = 'build-' + digest(Buffer.concat(outputs)).slice(0, 6)
+  files.set pointer, Buffer.from JSON.stringify name
+  forEvery path, index in assets
+    files.set ".wardell/#{name}/#{path}", outputs[index]
+  files
+
+# A separate production install disables npm bin links. Restore only the two
+# entry points used by npm start, the initial seed and the signed smoke probe.
+dependencies = (root, files, path = 'node_modules') ->
+  forEvery item in fs.readdirSync(join(root, path), withFileTypes: yes)
+    name = safeName "#{path}/#{item.name}"
+    if item.isDirectory()
+      dependencies root, files, name
+    otherwise
+      unless item.isFile()
+        panic make Error 'Unexpected dependency link or special file'
+      unless name is 'node_modules/.package-lock.json' or name.endsWith '.map'
+        files.set name, fs.readFileSync join(root, name)
+  files
+
+# The first preset supports positive OS and CPU selectors such as esbuild's
+# per-platform binaries. Apply the same rule to cache and release inventories.
+compatible = (pkg) ->
+  return no if pkg.os and process.platform not in pkg.os
+  return no if pkg.cpu and process.arch not in pkg.cpu
+  yes
+
+# Refuse missing or mismatched runtime packages, including transitives.
+validate = (files, provenance) ->
+  required = (path) ->
+    value = files.get path
+    unless value and value.length
+      panic make Error "Release needs a nonempty #{path}"
+    value
+  folder = selected required pointer
+  allowed = make Set [pointer]
+  forEvery path in assets
+    full = "#{folder}/#{path}"
+    required full
+    allowed.add full
+  manifest = JSON.parse required "#{folder}/manifest.json"
+  unless manifest.script is '/client.js' and manifest.style is '/client.css'
+    panic make Error 'Expected matching Kofu script and stylesheet'
+  required 'app.mamba'
+  required 'deploy/smoke.mamba'
+  pkg = JSON.parse required 'package.json'
+  lock = required 'package-lock.json'
+  unless digest(lock) is provenance.lockfile and pkg.name is provenance.application
+    panic make Error 'Package metadata does not match provenance'
+  forEvery path in Object.values commands
+    required "node_modules/#{path}"
+  forEvery [dep, version] in Object.entries provenance.packages
+    installed = JSON.parse required "node_modules/#{dep}/package.json"
+    unless installed.version is version and pkg.dependencies[dep] is version
+      panic make Error 'Runtime package version mismatch'
+  forEvery [name, item] in Object.entries(JSON.parse(lock).packages) when name
+    if item.dev or not compatible item
+      panic make Error 'Unexpected development or foreign package' if files.has "#{name}/package.json"
+    otherwise
+      installed = JSON.parse required "#{name}/package.json"
+      unless installed.version is item.version
+        panic make Error 'Installed dependency differs from lockfile'
+  forEvery [path, bytes] in Array.from files
+    safeName path
+    if path.startsWith 'node_modules/'
+      panic make Error 'Unexpected dependency metadata' if path.endsWith('.map') or path is 'node_modules/.package-lock.json'
+    otherwise
+      unless application(path) or allowed.has path
+        panic make Error 'Unexpected release file'
+      if /-----BEGIN [A-Z ]*PRIVATE KEY-----|postgres(ql)?:\/\/[^/\s]+:[^/\s]+@|npm_[A-Za-z0-9]{36,}/.test bytes.toString 'utf8'
+        panic make Error 'Possible private material in application'
+  files
+
+# Use exclusive creation inside a new private directory. Never merge a previous
+# release or follow links supplied by the archive. A partial write is discarded.
+materialize = (target, files) ->
+  fs.mkdirSync target, mode: 448
+  attempt
+    forEvery [name, bytes] in Array.from files
+      path = join target, safeName(name)
+      fs.mkdirSync dirname(path), recursive: yes
+      fs.writeFileSync path, bytes, flag: 'wx', mode: 420
+    bin = join target, 'node_modules/.bin'
+    fs.mkdirSync bin
+    forEvery [command, path] in Object.entries commands
+      fs.chmodSync join(target, 'node_modules', path), 493
+      fs.symlinkSync "../#{path}", join(bin, command)
+  onFail issue
+    fs.rmSync target, recursive: yes, force: yes
+    panic issue
+
+share {application, safeName, compatible, bundle, dependencies, validate, materialize}

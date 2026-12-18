@@ -1,0 +1,285 @@
+# Rehearse a single owner's two live applications on one IP. The issuer
+# starts this process inside a loopback-only network with its own trust roots.
+# Keep signing identities, stores and databases separate behind one edge.
+# Rotate both certificates, change Todo routes and interrupt DNS proof or
+# database access for one host at a time. Check the peer throughout and
+# compare CLI status, recorded incidents and offline dashboard screenshots.
+grab assert from 'node:assert/strict'
+grab fs from 'node:fs'
+grab {join,resolve} from 'node:path'
+grab {pathToFileURL} from 'node:url'
+grab {tmpdir} from 'node:os'
+grab {once} from 'node:events'
+grab {spawn, spawnSync} from 'node:child_process'
+grab {traffic} from '../../dist/engine/traffic'
+grab {operate, serving} from '../../dist/engine/domain'
+grab {awaitChange} from '../../dist/engine/nginx'
+grab {choosePort} from '../acceptance/runtime'
+grab {withStore, setup} from '../acceptance/private'
+grab {journey} from '../acceptance/contract'
+grab {browsers} from '../acceptance/browser'
+grab {chromium} from 'playwright'
+
+work = tmpdir()
+dir = join work, 'edge'
+file = join work, 'targets.json'
+cafe = 'https://cafe.earvin.test'
+tasks = 'https://todos.earvin.test'
+cli = join __dirname, '../../dist/cli/earvin.js'
+invoke = (args, status = 0) ->
+  result = spawnSync process.execPath, [cli,'domain'].concat(args), {encoding:'utf8',timeout:60000}
+  assert.equal result.status, status, result.stderr + result.stdout
+  JSON.parse result.stdout
+
+# Each application has its own signing key, listener, store and database.
+openApp = (env, name, labels, origin) ->
+  folder = join work,name
+  read = (label) ->
+    {digest,provenance} = JSON.parse fs.readFileSync join(folder,label + '.json')
+    assert.equal provenance.candidate.origin, origin
+    {digest,fingerprint:provenance.plan,archive:join(folder,label + '.earvin'),publicKey:join(folder,'trusted.pem')}
+  [first, second] = labels.map read
+  port = Number waitForIt choosePort()
+  waitForIt setup first, env
+  session = traffic port,first.publicKey,env,undefined,{store:join(work,name + '-store')}
+  promote = (release) ->
+    waitForIt session.stage release
+    assert.equal (waitForIt session.promote release.digest).observed, release.digest
+  restore = ->
+    review = waitForIt session.plan first.digest
+    assert.equal (waitForIt session.confirm review.approval).observed, first.digest
+  target = {origin,port,addresses:['127.0.0.1']}
+  {session,first,second,promote,restore,target}
+
+dnsServer = (records, dropCafe = no) ->
+  args = ['--no-daemon','--conf-file=/dev/null','--no-hosts','--no-resolv','--bind-interfaces','--listen-address=127.0.0.1','--address=/earvin.test/127.0.0.1','--local=/earvin.test/','--cache-size=0']
+  forEvery entry, index in records
+    proof = if dropCafe and index is 0 then 'earvin=wrong' otherwise entry.TXT.value
+    args.push '--txt-record=' + entry.TXT.name + ',' + proof
+  server = spawn '/usr/sbin/dnsmasq', args, stdio:['ignore','ignore','pipe']
+  waitForIt once server.stderr, 'data'
+  assert.equal server.exitCode, nothing
+  server
+
+stop = (child) ->
+  if child?.kill()
+    waitForIt once child, 'exit'
+
+# Check both directions. Even a known Host header must match the TLS name.
+isolation = ->
+  forEvery [origin,other,path] in [[cafe,tasks,'/tasks/done'],[tasks,cafe,'/orders/new']]
+    assert.equal (waitForIt fetch origin + path).status, 404
+    reply = spawnSync 'curl', ['--cacert',process.env.SSL_CERT_FILE,'-sS','-o','/dev/null','-w','%{http_code}','-H','Host: ' + make URL(other).host,origin]
+    assert.equal reply.stdout.toString(), '421'
+    redirect = waitForIt fetch origin.replace('https:', 'http:') + '/?check=1', redirect:'manual'
+    assert.equal redirect.headers.get('location'), origin + '/?check=1'
+  assert.equal (waitForIt fetch tasks + '/api/items').status, 404
+  assert.equal (waitForIt fetch cafe + '/_kofu/session', method:'POST').status, 404
+  assert.ok invoke(['probe',dir]).ok
+
+# Open a real CLI snapshot offline. Expanding the exact archive identity
+# must work on small screens without scripts or any additional requests.
+capture = (browser, label, code, digest) ->
+  history = label.startsWith 'history'
+  action = if history then 'history' otherwise 'status'
+  args = [cli,'domain',action,dir]
+  args.push '--quick' if label is 'quick'
+  args.push '--html'
+  result = spawnSync process.execPath,args,{encoding:'utf8',timeout:60000}
+  assert.equal result.status,code,result.stderr
+  assert.doesNotMatch result.stdout, /earvin=|127[.]0[.]0[.]1|<script|_wardell|PRIVATE KEY/
+  folder = resolve 'artifacts/https/status'
+  fs.mkdirSync folder,recursive:yes
+  fileName = join folder,label + '.html'
+  fs.writeFileSync fileName,result.stdout,mode:384
+  view = waitForIt browser.newPage()
+  requests = []
+  view.on 'request', (req) -> requests.push req.url()
+  uri = pathToFileURL(fileName).href
+  waitForIt view.goto uri
+  assert.equal waitForIt view.locator('article').count(),2
+  assert.equal waitForIt view.locator('.Review').count(),code
+  forEvery width in [1440,834,390]
+    waitForIt view.setViewportSize {width,height:900}
+    waitForIt view.screenshot {path:join(folder,"#{label}-#{width}.png"),fullPage:yes}
+    if history
+      assert.ok waitForIt view.locator('.event.opened').count()
+      assert.ok waitForIt view.locator('.event.recovered').count()
+    otherwise
+      waitForIt view.locator('summary').first().click()
+      assert.equal waitForIt view.locator('details[open] dd').first().textContent(),digest
+    assert.ok waitForIt view.evaluate -> document.documentElement.scrollWidth <= window.innerWidth
+    waitForIt view.locator('summary').first().click() unless history
+  assert.deepEqual requests,[uri]
+  waitForIt view.close()
+
+exercise = (cafeEnv, todoEnv, outage) ->
+  food = waitForIt openApp cafeEnv,'bundle',['r042','r044'],cafe
+  attempt
+    waitForIt food.promote food.first
+    board = waitForIt openApp todoEnv,'board',['tasks-a','tasks-b'],tasks
+    waitForIt board.promote board.first
+    fs.writeFileSync file, JSON.stringify [food.target,board.target]
+    records = invoke ['init-many',dir,file]
+    dns = waitForIt dnsServer records
+    launch = ->
+      edge = spawn process.env.EARVIN_NGINX, ['-p',dir + '/','-c','edge.conf'], stdio:'inherit'
+      waitForIt awaitChange (-> fs.existsSync join(dir,'edge.pid')), 3000
+      edge
+    edge = waitForIt launch()
+    report = invoke ['renew',dir]
+    assert.ok report.ok, JSON.stringify report
+    [coffee, list] = report.sites.map (row) -> row.result
+    assert.notEqual coffee.fingerprint, list.fingerprint
+    waitForIt isolation()
+    present 'PASS independent HTTP-01 certificates, redirects, SNI and route lists on one IP'
+    # Exercise rapid serial reloads against the local ACME issuer. Only
+    # the renewal clock advances. TLS trust and time checks remain real.
+    forEvery cycle in [1..3]
+      due = Math.max(Date.parse(coffee.expires),Date.parse(list.expires)) - 86400000
+      rotation = waitForIt operate ['renew',dir],process.env,missing,due
+      assert.ok rotation.ok,JSON.stringify(rotation)
+      priorLeaves = [coffee.fingerprint,list.fingerprint]
+      [coffee,list] = rotation.sites.map (entry) -> entry.result
+      forEvery leaf in [coffee,list]
+        assert.equal leaf.state,'activated'
+        assert.ok leaf.fingerprint not in priorLeaves
+        assert.ok waitForIt serving {host:leaf.host},leaf.fingerprint
+      waitForIt isolation()
+    present 'PASS six consecutive certificate rotations with exact live fingerprints on both hosts'
+    waitForIt journey cafe, 'https'
+    browser = waitForIt chromium.launch()
+    snapshot = (code = 0, quick = no) ->
+      args = ['status',dir]
+      args.push '--quick' if quick
+      invoke args, code
+    sample = (code = 0) -> invoke ['monitor',dir],code
+    first = snapshot()
+    assert.equal fs.existsSync(join(dir,'monitor.sqlite')),no
+    assert.equal sample().mode,'full'
+    assert.equal sample().mode,'quick'
+    assert.equal first.healthy,2,JSON.stringify(first)
+    assert.equal first.sites[0].release.digest,food.first.digest
+    assert.equal first.sites[1].release.digest,board.first.digest
+    waitForIt capture browser,'healthy',0,food.first.digest
+    brief = snapshot 0,yes
+    assert.equal brief.mode,'quick'
+    forEvery row,index in brief.sites
+      assert.equal row.routes,'homepage'
+      assert.deepEqual row.release,first.sites[index].release
+    selected = invoke ['status',dir,list.host,'--quick']
+    assert.equal selected.sites.length,1
+    assert.equal selected.sites[0].release.digest,board.first.digest
+    waitForIt capture browser,'quick',0,food.first.digest
+    present 'PASS quick dashboard checks both homepages and supports single-host selection'
+    present 'PASS offline dashboard verifies both active archives and fits all three browser sizes'
+    page = waitForIt browser.newPage()
+    page.setDefaultTimeout 9000
+    waitForIt page.goto tasks
+    waitForIt page.fill '[aria-label="New task"]','Order lunch'
+    waitForIt page.click '.compose button'
+    waitForIt page.waitForSelector '.title:has-text("Order lunch")'
+    # Keep all three carts open while Todo changes its route contract.
+    switchNow = ->
+      waitForIt board.promote board.second
+      drift = sample 1
+      assert.equal drift.changes[0].host,list.host
+      assert.deepEqual drift.changes[0].event.issues,['Configuration mismatch']
+      assert.deepEqual sample(1).changes,[]
+      stale = snapshot 1
+      assert.equal stale.sites[0].ok,yes
+      assert.equal stale.sites[1].config,'mismatch'
+      assert.equal stale.sites[1].release,nothing
+      assert.equal snapshot(1,yes).sites[1].config,'mismatch'
+      waitForIt stop dns
+      dns = waitForIt dnsServer records, yes
+      partial = invoke ['renew',dir], 1
+      assert.equal partial.sites[0].ok, no
+      assert.equal partial.sites[1].result.state, 'activated'
+      lost = snapshot 1
+      dnsFailure = sample 1
+      assert.equal dnsFailure.mode,'full'
+      assert.deepEqual dnsFailure.changes.map((change) -> change.event.kind),['opened','recovered']
+      assert.deepEqual dnsFailure.changes[0].event.issues,['DNS proof failed']
+      assert.equal invoke(['history',dir,list.host]).sites.length,1
+      assert.equal lost.sites[0].dns,'failed'
+      assert.equal snapshot(1,yes).sites[0].dns,'failed'
+      assert.equal lost.sites[0].release.digest,food.first.digest
+      assert.equal lost.sites[1].release.digest,board.second.digest
+      waitForIt capture browser,'dns',1,food.first.digest
+      present 'PASS dashboard distinguishes missing DNS proof from a changed route list'
+      assert.equal (waitForIt fetch tasks + '/api/board').status, 200
+      assert.equal (waitForIt fetch cafe + '/api/board').status, 404
+      assert.ok waitForIt serving {host:coffee.host}, coffee.fingerprint
+      later = Date.parse(list.expires) - 86400000
+      renewed = waitForIt operate ['renew',dir,list.host], process.env, undefined, later
+      assert.notEqual renewed.fingerprint, list.fingerprint
+      assert.ok waitForIt serving {host:coffee.host}, coffee.fingerprint
+      waitForIt stop dns
+      dns = waitForIt dnsServer records
+      assert.equal sample().changes[0].event.kind,'recovered'
+      waitForIt food.promote food.second
+      assert.equal snapshot().sites[0].release.digest,food.second.digest
+      waitForIt page.click 'input[type=checkbox]'
+      waitForIt page.waitForSelector '.count:has-text("1 of 1 done")'
+      waitForIt isolation()
+      present 'PASS Todo gained a route and renewed while Goat Cafe lacked TXT proof and kept its open carts'
+    rollback = ->
+      waitForIt food.restore()
+      assert.equal (waitForIt fetch tasks + '/api/board').status, 200
+      waitForIt board.restore()
+      assert.equal (waitForIt fetch tasks + '/api/board').status, 404
+      assert.equal invoke(['renew',dir,list.host]).state, 'activated'
+    reboot = ->
+      waitForIt stop edge
+      edge = waitForIt launch()
+      waitForIt isolation()
+      waitForIt outage ->
+        assert.equal (waitForIt fetch cafe + '/api/items').status, 401
+        outageReport = snapshot 1
+        incident = sample 1
+        assert.equal incident.changes[0].host,list.host
+        assert.deepEqual incident.changes[0].event.issues,['App unverified']
+        assert.deepEqual sample(1).changes,[]
+        waitForIt capture browser,'history-outage',1
+        assert.equal outageReport.sites[0].ok,yes
+        assert.equal outageReport.sites[1].application,'unverified'
+        assert.equal outageReport.sites[1].release,nothing
+        assert.equal snapshot(1,yes).sites[1].release,nothing
+        waitForIt capture browser,'outage',1,food.first.digest
+      recovery = sample()
+      assert.equal recovery.mode,'full'
+      assert.equal recovery.changes[0].event.kind,'recovered'
+      log = invoke ['history',dir]
+      assert.deepEqual log.sites.map((site) -> site.events.length),[2,4]
+      assert.equal log.sites[1].events[0].since,log.sites[1].events[1].at
+      waitForIt capture browser,'history',0
+      present 'PASS monitor tracks independent DNS, routing and database incidents through recovery'
+      restored = snapshot()
+      afterRollback = snapshot 0,yes
+      forEvery row,index in restored.sites
+        assert.deepEqual afterRollback.sites[index].release,row.release
+        initial = first.sites[index].release
+        assert.equal row.release.digest,initial.digest
+        assert.notEqual row.release.generation,initial.generation
+      present 'PASS dashboard isolates database failure and confirms new generations after rollback'
+      waitForIt page.reload()
+      waitForIt page.waitForSelector 'input:checked'
+      assert.equal waitForIt page.textContent('.title'), 'Order lunch'
+      waitForIt page.click '[aria-label="Remove Order lunch"]'
+      waitForIt page.waitForSelector '.empty'
+      present 'PASS shared restart, independent rollbacks and Todo database outage preserved both applications'
+    versions = {from:food.first.digest,to:food.second.digest,orders:[],reboot}
+    waitForIt browsers cafe, rollback, 'https/shared', switchNow, versions
+    if process.env.EARVIN_BENCH_HTTPS is 'yes'
+      pair = waitForIt require('../../benchmarks/shared').measure cafe, tasks
+      waitForIt require('../../benchmarks/status').measure dir, snapshot, pair
+  regardless
+    waitForIt browser?.close()
+    waitForIt stop edge
+    waitForIt stop dns
+    waitForIt board?.session.stop()
+    waitForIt food.session.stop()
+
+waitForIt withStore (cafeEnv) ->
+  withStore (todoEnv, outage) -> exercise cafeEnv, todoEnv, outage

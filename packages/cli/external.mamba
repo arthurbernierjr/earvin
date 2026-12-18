@@ -1,0 +1,105 @@
+# External databases use workstation clients. Only contact an explicitly
+# supplied URI that matches the protected live setting. Never turn a remote
+# environment file into an instruction to connect somewhere unexpected.
+grab fs from 'node:fs'
+grab {join} from 'node:path'
+grab {parseEnv} from 'node:util'
+grab {spawnSync} from 'node:child_process'
+grab {randomBytes} from 'node:crypto'
+
+# Native tools may report secrets on either stream. Only return the name
+# of the failing operation. URI credentials never appear in command arguments.
+execute = (name,args,env,output = 'ignore') ->
+  result = spawnSync name,args,{env,stdio:['ignore',output,'ignore'],timeout:3600000}
+  unless result.status is 0
+    panic make Error "#{name} failed. Check client installation, permissions, connection and disk space."
+  return
+
+# Scope the database name to a single ordinary application namespace.
+# Restrict libpq options to connection fields, including private sockets
+# for local rehearsals. Leave driver-specific URI options to MongoDB.
+connection = (store,uri) ->
+  attempt
+    url = make URL uri
+    name = url.pathname.slice 1
+    mongo = store is 'mongodb'
+    protocols = if mongo then ['mongodb:','mongodb+srv:'] otherwise ['postgresql:','postgres:']
+    unless url.protocol in protocols and url.hostname and /^[a-zA-Z][a-zA-Z0-9_]{0,47}$/.test(name) and name not in ['admin','config','local','postgres','template0','template1']
+      panic make Error 'Invalid database'
+    env = {PATH:process.env.PATH,HOME:process.env.HOME}
+    unless mongo
+      env.PGHOST = url.hostname
+      env.PGPORT = url.port or '5432'
+      env.PGUSER = decodeURIComponent url.username
+      env.PGPASSWORD = decodeURIComponent url.password
+      env.PGDATABASE = name
+      forEvery [key,value] in Array.from url.searchParams
+        unless key in ['sslmode','host','port']
+          panic make Error 'Unsupported PostgreSQL parameter'
+        env['PG' + key.toUpperCase()] = value
+    {name,mongo,env,url}
+  onFail
+    panic make Error 'Check the external database URI and use one named application database'
+
+# Pass MongoDB credentials through a transient owner-only YAML file.
+# Disable namespace wildcards in the database name before remapping.
+mongoTool = (dir,uri,name,args,env) ->
+  path = join dir,'client.yaml'
+  fs.writeFileSync path,'uri: ' + JSON.stringify(uri) + '\n',{mode:384,flag:'wx'}
+  attempt
+    execute name,['--config',path].concat(args),env
+  regardless
+    fs.unlinkSync path
+
+setting = (store) -> if store is 'mongodb' then 'MONGO_URI' otherwise 'POSTGRES_URI'
+
+# Append the external archive as one additional line. SSH already emitted
+# the final separator. No provider service or server-side helper is installed.
+dump = (dir,wire,fields) ->
+  {store,live} = fields
+  uri = process.env.EARVIN_SOURCE_URI
+  unless uri and parseEnv(Buffer.from(live,'base64').toString())[setting(store)] is uri
+    panic make Error 'Set EARVIN_SOURCE_URI privately to the live application connection for this backup'
+  {mongo,env} = connection store,uri
+  file = join dir,'remote.dump'
+  if mongo
+    mongoTool dir,uri,'mongodump',['--gzip','--archive=' + file],env
+  otherwise
+    execute 'pg_dump',['-Fc','--file',file],env
+  fd = fs.openSync wire,'a'
+  attempt
+    execute 'base64',['-w0',file],env,fd
+  regardless
+    fs.closeSync fd
+
+# Explicit two-step recovery prevents an app rebuild from quietly attaching
+# to production. Create a PostgreSQL database exclusively or give MongoDB
+# a fresh unpredictable namespace. No existing database gets dropped.
+destination = (point) ->
+  key = setting point.store
+  original = connection point.store,parseEnv(point.runtime.toString())[key]
+  uri = process.env.EARVIN_RESTORE_URI
+  next = connection point.store,uri
+  if original.name is next.name or /['\r\n]/.test uri
+    panic make Error 'Supply a different application database name in EARVIN_RESTORE_URI'
+  {original,next,uri,key}
+
+restore = (dir,point,io,host) ->
+  {original,next,uri} = destination point
+  {name,mongo,env,url} = next
+  if mongo
+    # Leave room for the suffix so the Ubuntu reconnection step
+    # accepts the generated name even with a long operator prefix.
+    name = name.slice(0,35) + '_' + randomBytes(6).toString('hex')
+  io.say 'Restore into a new database · ' + name
+  return yes unless (waitForIt io.ask 'Type the exact domain to create and load the new database') is host
+  if mongo
+    url.pathname = '/'
+    mongoTool dir,url.href,'mongorestore',['--gzip','--archive=' + point.data,'--stopOnError','--nsInclude=' + original.name + '.*','--nsFrom=' + original.name + '.*','--nsTo=' + name + '.*'],env
+  otherwise
+    execute 'createdb',['--maintenance-db=postgres',name],env
+    execute 'pg_restore',['--single-transaction','--no-owner','--no-privileges','-d',name,point.data],env
+  io.say 'Loaded ' + name + '. Check the data, then set EARVIN_RESTORE_URI to that database before rebuilding Ubuntu.'
+  yes
+
+share {dump,restore,destination,execute,connection}

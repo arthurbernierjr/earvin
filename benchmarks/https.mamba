@@ -1,0 +1,35 @@
+# Compare the two listeners on the same running release and PostgreSQL
+# store. Reverse the order for the second pair to reduce warm-up bias.
+# The cafe HTTPS rehearsal supplies a signed-in customer after rollback.
+# Six readers must find the same burger and its updated $8 price through
+# each listener. Pool the two runs per listener for the median rate. The
+# exported workload also powers the reference checkout comparison.
+grab assert from 'node:assert/strict'
+grab {writeFileSync} from 'node:fs'
+grab {series, percentile} from './series'
+grab {request} from '../tests/acceptance/contract'
+
+workload = (token, burger) ->
+  (origin) ->
+    call = request origin
+    series 6, 100, ->
+      items = waitForIt call 'GET', '/api/items', 200, token
+      assert.equal items.length, 22
+      assert.equal items[0]._id, burger
+      assert.equal items[0].price, 8
+
+compare = (inner, outer, token, burger) ->
+  measure = workload token, burger
+  rounds = {loopback: [], https: []}
+  forEvery targets in [[inner,outer],[outer,inner]]
+    forEvery target in targets
+      key = if target is inner then 'loopback' otherwise 'https'
+      rounds[key].push waitForIt measure target
+  median = (runs) ->
+    rates = runs[0].roundsPerSecond.concat runs[1].roundsPerSecond
+    percentile rates, 0.5
+  result = {rounds, loopback: median(rounds.loopback), https: median(rounds.https)}
+  writeFileSync 'artifacts/https/menu-phase-16.json', JSON.stringify(result, null, 2) + '\n'
+  present "Warm menu reads/s · loopback #{result.loopback} · HTTPS #{result.https}"
+
+share {compare, workload}

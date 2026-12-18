@@ -1,0 +1,203 @@
+# openRelease authenticates a fresh extraction for each worker. It selects
+# the three runtime credentials and passes the signed schema, versions and
+# available layout fingerprint to boot for comparison with the actual app.
+# prepareStore requires explicit digest approval and a matching completion
+# message. A missing result leaves the operator to inspect the database.
+#
+# startCandidate reads the signed browser assets before forking. One deadline
+# covers the listener, consecutive probes, route and asset checks, smoke and
+# final readiness. Rejection stops the worker and reports the failed stage.
+# Success returns a private handle whose extraction lasts until worker exit.
+# Await stop() when finished. Traffic selection belongs to the coordinator.
+grab fs from 'node:fs'
+grab {tmpdir} from 'node:os'
+grab {join} from 'node:path'
+grab {once} from 'node:events'
+grab {setTimeout: sleep} from 'node:timers/promises'
+grab {identity} from './ownership'
+grab {advance} from './lifecycle'
+grab {receive} from './archive'
+grab {journal, worker} from './worker'
+grab {checkedRoutes} from './routes'
+grab {qualify, healthy, inspectApplication, smoke} from './probes'
+
+# This preset uses the three named runtime credentials only. Authority to
+# read another operator variable cannot come from a project manifest.
+settings = (policy, bindings, port) ->
+  unless policy and Number.isInteger(policy.consecutivePasses) and 1 <= policy.consecutivePasses <= 10 and Number.isInteger(policy.deadlineSeconds) and 1 <= policy.deadlineSeconds <= 600 and /^https:\/\/[a-z0-9.-]+$/.test policy.origin
+    panic make Error 'Rebuild with a valid signed candidate policy'
+  checkedRoutes policy.routes
+  unless Number.isInteger(port) and (port is 0 or 1024 <= port <= 65535)
+    panic make Error 'Expected an automatic or unprivileged private port'
+  unless Number.isInteger(policy.drainSeconds) and 1 <= policy.drainSeconds <= 60
+    panic make Error 'Rebuild with a signed drain interval'
+  env =
+    EARVIN_DRAIN_MS: String(policy.drainSeconds * 1000)
+    NODE_ENV: 'production'
+    PORT: String port
+    WARDELL_KOFU: 'yes'
+    KOFU_ORIGIN: policy.origin
+    MAMBA_TYPECHECK: 'error'
+  forEvery name in ['POSTGRES_URI', 'SECRET', 'KOFU_SESSION_KEY']
+    value = bindings[name]
+    unless typeof value is 'string' and value.trim() and not value.includes '\0'
+      panic make Error "Set #{name} for the candidate"
+    env[name] = value
+  if env.SECRET is env.KOFU_SESSION_KEY
+    panic make Error 'Supply independent Wardell and Kofu keys'
+  env
+
+# The worker reports a fixed outcome code. Never pass arbitrary child output
+# through a user-visible error, including an unexpected IPC payload.
+failures = make Map Object.entries
+  occupied: 'database is not empty'
+  seededAlready: 'database already seeded'
+  differentRelease: 'use the initializing release for the seed'
+  uninitialized: 'run state-init first'
+  unseeded: 'run state-seed first'
+  contract: 'incompatible application, origin, schema, model layout or binding versions'
+  keys: 'runtime keys changed'
+  drift: 'Wardell registry changed'
+  database: 'check PostgreSQL connectivity and physical schema'
+
+# Require the signed schema and binding versions even when a legacy archive
+# lacks a layout. The worker still hashes the models for the store identity.
+openRelease = (release, bindings, port, mode, inspect, preparing) ->
+  {archive, publicKey, fingerprint, digest} = release
+  folder = fs.mkdtempSync join(tmpdir(), 'earvin-candidate-')
+  root = join folder, 'app'
+  cleanup = -> fs.rmSync folder, recursive: yes, force: yes
+  attempt
+    preparing folder if preparing
+    report = receive archive, publicKey, fingerprint, digest, root
+    policy = report.provenance.candidate
+    env = settings policy, bindings, port
+    {schema, origin, versions} = policy
+    unless typeof schema is 'string' and /^[a-z][a-z0-9-]{0,62}$/.test schema
+      panic make Error 'Rebuild with a signed schema'
+    forEvery name in ['SECRET', 'KOFU_SESSION_KEY', 'POSTGRES_URI']
+      unless Number.isSafeInteger(versions?[name]) and versions[name] > 0
+        panic make Error 'Rebuild with signed binding versions'
+    task = {mode, schema, origin, versions, digest, application: report.provenance.application, layout: report.provenance.layout}
+    inspect report.provenance if inspect
+    log = journal()
+    if mode is 'app'
+      expected = assets root
+      phase = advance {fingerprint, state: report.state}, 'staging', fingerprint
+    job = worker root, mode, env, log, task
+    {folder, root, task, cleanup, policy, job, log, expected, phase}
+  onFail issue
+    cleanup()
+    panic issue
+
+# Explicit, digest-bound offline operation. A candidate has no option that
+# invokes this path. A missing completion message leaves the result unknown.
+prepareStore = (release, bindings, mode, approval) ->
+  unless mode in ['initialize', 'seed'] and approval is release.digest
+    panic make Error 'Approve this release digest for initialization or seeding'
+  {job, task, cleanup, policy} = openRelease release, bindings, 0, mode
+  attempt
+    expected = if mode is 'initialize' then 'initialized' otherwise 'seeded'
+    timer = setTimeout (-> job.stop 200), policy.deadlineSeconds * 1000
+    result = nothing
+    job.child.once 'message', (reply) -> result = reply.result
+    code = waitForIt job.done
+    clearTimeout timer
+    unless code is 0 and result is expected
+      reason = failures.get(result) orElse 'uncertain result, inspect the database'
+      panic make Error "State setup refused (#{reason})"
+    state: result, digest: task.digest, schema: task.schema
+  regardless
+    cleanup()
+
+# Read the two authenticated files before starting any application code.
+assets = (root) ->
+  folder = JSON.parse fs.readFileSync join(root, '.wardell/current.json')
+  publicDir = join root, '.wardell', folder, 'public'
+  'client.js': fs.readFileSync join(publicDir, 'client.js')
+  'client.css': fs.readFileSync join(publicDir, 'client.css')
+
+# Validate a single candidate within one deadline. Every request is scoped to
+# the bound worker, including the app's independent, credential-free script.
+check = (app, root, policy, expected, state, signal, log) ->
+  [{listener: port, result}] = waitForIt once app.child, 'message', {signal}
+  if failures.has result
+    state.stage = "shared state (#{failures.get result})"
+    # Let the worker finish its own shutdown after reporting a refusal.
+    waitForIt Promise.race [app.done, sleep(300, undefined, {ref: no})]
+    panic make Error 'Incompatible store'
+  unless Number.isInteger(port) and 1024 <= port <= 65535
+    panic make Error 'Invalid private port'
+  state.origin = "http://127.0.0.1:#{port}"
+  waitForIt qualify state, policy.consecutivePasses, signal
+  waitForIt inspectApplication state, expected, signal, policy.routes
+  waitForIt smoke root, state, signal, log
+  state.stage = 'final readiness'
+  unless waitForIt healthy state.origin, 'ready', signal
+    panic make Error 'Lost readiness after smoke'
+  signal.throwIfAborted()
+
+# Example: handle = waitForIt startCandidate release, credentials
+# Call handle.stop() when finished. Unexpected exits also remove the extraction.
+startCandidate = (release, bindings, options = {}) ->
+  {archive, publicKey, fingerprint, digest} = release
+  owner = options.signal orElse make AbortController().signal
+  owner.throwIfAborted()
+  {folder, root, task, cleanup, policy, job: app, log, expected, phase} = openRelease release, bindings, options.port orElse 0, 'app', options.inspect, options.preparing
+  state = stage: 'listener', attempts: 0, live: no, ready: no
+  clock = make AbortController()
+  timer = setTimeout (-> clock.abort()), policy.deadlineSeconds * 1000
+  signal = AbortSignal.any [clock.signal, owner, app.lost]
+  attempt
+    # Run the coordinator's synchronous write after fork, before yielding
+    # to IPC. A failed write must retire this private worker like a bad probe.
+    if options.started
+      state.stage = 'archive checkpoint'
+      options.started()
+      state.stage = 'listener'
+    waitForIt check app, root, policy, expected, state, signal, log
+    phase = advance phase, 'ready', fingerprint
+  onFail issue
+    phase = advance phase, 'rejected', fingerprint
+    reason = if owner.aborted then 'cancelled' otherwise if clock.signal.aborted then 'deadline exceeded' otherwise if app.lost.aborted then 'worker exited' otherwise 'check failed'
+    waitForIt app.stop 300
+    cleanup()
+    problem = make Error "Candidate rejected at #{state.stage} (#{reason})"
+    problem.report = {state: phase.state, stage: state.stage, live: state.live, passes: state.passes, pid: app.child.pid, logs: log.snapshot()}
+    panic problem
+  regardless
+    clearTimeout timer
+
+  # No routable address is returned until every probe passes. Once the worker
+  # exits, even a retained handle stops reporting a ready address.
+  stop = ->
+    app.stop policy.drainSeconds * 1000 + 2000
+    closed
+  finish = (code) ->
+    owner.removeEventListener 'abort', stop
+    cleanup()
+    code
+  closed = app.done.then finish
+  owner.addEventListener 'abort', stop
+  status = ->
+    return {state: 'stopped'} if app.lost.aborted
+    return {state: 'stopping'} if app.stopping()
+    state: phase.state
+    origin: state.origin
+    pid: app.child.pid
+    fingerprint: fingerprint
+    digest: digest
+    drainSeconds: policy.drainSeconds
+    schema: task.schema
+    publicOrigin: task.origin
+    routes: policy.routes
+    attempts: state.attempts
+    passes: state.passes
+    logs: log.snapshot()
+  # Release snapshots come from verified bytes captured before any app code ran.
+  browserFiles = -> {'client.js': Buffer.from(expected['client.js']), 'client.css': Buffer.from(expected['client.css'])}
+  lease = -> app.child.send 'earvin:leased'
+  workerInfo = {pid: app.child.pid, stamp: identity(app.child.pid), folder}
+  {status, stop, closed, browserFiles, workerInfo, lease}
+
+share {startCandidate, settings, prepareStore}

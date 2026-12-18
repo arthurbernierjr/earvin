@@ -1,0 +1,75 @@
+# Exercise the local reading copy in Chromium. Check the intrinsic image
+# dimensions, navigation width and playback controls with no HTTP server.
+grab {chromium} from 'playwright'
+grab fs from 'node:fs'
+grab {resolve,join} from 'node:path'
+grab {pathToFileURL} from 'node:url'
+grab assert from 'node:assert/strict'
+root = resolve 'artifacts/handbook'
+browser = waitForIt chromium.launch()
+attempt
+  page = waitForIt browser.newPage()
+  page.on 'pageerror',(err) -> present err.message
+  names = ['index.html','README.html'].concat(fs.readdirSync(join(root,'docs')).map((n) -> 'docs/' + n))
+  seen = make Set()
+  forEvery width in [1280,390]
+    waitForIt page.setViewportSize {width,height:940}
+    forEvery name in names
+      waitForIt page.goto pathToFileURL(join(root,name)).href
+      assert.ok waitForIt page.evaluate -> document.documentElement.scrollWidth <= window.innerWidth
+      if name is 'README.html'
+        waitForIt page.evaluate -> document.getElementById('deploy-a-node-http-service').scrollIntoView()
+      if name isnt 'index.html'
+        assert.ok (waitForIt page.locator('.terminal').count()) > 0
+      if width is 1280
+        media = waitForIt page.evaluate ->
+          paths = []
+          forEvery img in document.querySelectorAll('.terminal img')
+            img.loading = 'eager'
+            waitForIt img.decode()
+            paths.push img.src
+          forEvery v in document.querySelectorAll('video')
+            pic = make Image()
+            pic.src = v.poster
+            waitForIt pic.decode()
+            v.preload = 'metadata'
+            waitForIt make Promise (done,fail) ->
+              v.onloadedmetadata = -> done yes
+              v.onerror = -> fail make Error v.src
+              v.load()
+            panic make Error v.src unless v.duration is 6 and v.videoWidth is 1440 and v.videoHeight is 720
+            paths.push v.poster,v.src
+          paths
+        seen.add path forEvery path in media
+      if name is 'README.html'
+        waitForIt page.locator('.terminal summary').first().click()
+        assert.ok waitForIt page.locator('.terminal details pre').first().isVisible()
+      if name is 'index.html'
+        assert.equal (waitForIt page.locator('.plate').count()),1
+        button = page.locator('figure button')
+        waitForIt button.click {timeout:2000}
+        waitForIt page.waitForFunction (-> document.querySelector('video').currentTime > 0.05),null,{timeout:3000}
+        waitForIt button.click()
+        assert.ok waitForIt page.evaluate -> document.querySelector('video').paused
+    present width,names.length,'pages passed'
+  present seen.size,'unique assets'
+  assert.equal seen.size,fs.readdirSync(join(root,'media'),{recursive:yes}).filter((p) -> /[.](png|mp4)$/.test(p)).length
+  scenes = JSON.parse fs.readFileSync('handbook/scenes.json','utf8')
+  widths = waitForIt page.evaluate ((scenes) ->
+    ctx = document.createElement('canvas').getContext('2d')
+    overflow = []
+    test = (font,value,max) ->
+      ctx.font = font + ' Fira Sans,sans-serif'
+      w = ctx.measureText(value).width
+      overflow.push [value,Math.ceil(w),max] if w > max
+    forEvery [tag,title,footer,layout,items] in Object.values(scenes)
+      test '650 54px',title,1312
+      test '500 29px',footer,1250
+      forEvery [icon,label,detail] in items
+        test '600 31px',label,248
+        test '500 24px',detail,299
+    overflow
+  ),scenes
+  assert.deepEqual widths,[]
+regardless
+  waitForIt browser.close()

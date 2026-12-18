@@ -1,0 +1,146 @@
+# Run both engines on one host, alternating which goes first. The operator
+# supplies a trusted, compiled reference checkout outside the release tree.
+# Keep the reference first and current build second in the result arrays.
+# Compare plan identity, enrollment and preflight latency, then serve each
+# signed cafe through its own proxy against one database. Match the full
+# menu before timing. The standalone preflight driver reuses the same
+# engine loader and trial order without starting the application workload.
+grab {randomUUID} from 'node:crypto'
+grab fs from 'node:fs'
+grab {join, resolve} from 'node:path'
+grab {tmpdir} from 'node:os'
+grab {execFileSync} from 'node:child_process'
+grab {once} from 'node:events'
+grab assert from 'node:assert/strict'
+grab {withProject, refs} from '../tests/fixture'
+grab {choosePort} from '../tests/acceptance/runtime'
+grab {request} from '../tests/acceptance/contract'
+grab {summary, series, percentile} from './series'
+
+# A clean plan must have exactly the same fingerprint on both engines.
+# Warm both on the same unchanged Git checkout before interleaving reads.
+plans = (engines) ->
+  withProject ({root}) ->
+    times = [[], []]
+    fingerprint = engines[0].plan(root, refs).fingerprint
+    assert.equal engines[1].plan(root, refs).fingerprint, fingerprint
+    forEvery trial in [1..20]
+      forEvery i in [0,1,1,0]
+        start = performance.now()
+        value = engines[i].plan(root, refs)
+        times[i].push performance.now() - start
+        assert.equal value.fingerprint, fingerprint
+    times.map summary
+
+close = (server) ->
+  stopped = once server, 'close'
+  server.close()
+  waitForIt stopped
+
+# Match the existing remote trial. Each measurement follows a new pairing,
+# checks an idle receiver and includes the private socket and port bind.
+check = (engine, root, number, warm, cold, enrollment) ->
+  dir = join root, String number
+  fs.mkdirSync dir, mode: 448
+  fs.copyFileSync join(root, name), join(dir, name) forEvery name in ['host.crt','host.key']
+  path = join dir, 'receiver.sock'
+  invite = join dir, 'invite'
+  profile = join dir, 'profile'
+  port = Number waitForIt choosePort()
+  worker = waitForIt engine.receiver port, join(dir,'store'), 'unused', {}, {}
+  attempt
+    worker.server.listen path
+    waitForIt once worker.server, 'listening'
+    server = engine.agent dir, path
+    server.listen 0, '127.0.0.1'
+    waitForIt once server, 'listening'
+    access = engine.access dir
+    attempt
+      access.invite 'https://127.0.0.1:' + server.address().port, invite
+    regardless
+      access.close()
+    start = performance.now()
+    assert.ok (waitForIt engine.enroll invite, profile).paired
+    enrollment.push performance.now() - start
+    forEvery fresh in [no,yes]
+      started = performance.now()
+      result = waitForIt engine.remote profile, 'preflight', [], fresh
+      elapsed = performance.now() - started
+      assert.equal result.state, 'idle'
+      assert.equal result.origin, "http://127.0.0.1:#{port}"
+      samples = if fresh then cold otherwise warm
+      samples.push elapsed
+  regardless
+    waitForIt close server if server?.listening
+    waitForIt close worker.server if worker.server.listening
+    waitForIt worker.stop()
+
+preflights = (engines, blocks = 10) ->
+  root = fs.mkdtempSync join(tmpdir(), 'earvin-pair-')
+  enrollment = [[],[]]
+  warm = [[],[]]
+  fresh = [[],[]]
+  attempt
+    execFileSync 'openssl', ['req','-x509','-newkey','rsa:2048','-nodes','-days','1','-subj','/CN=127.0.0.1','-addext','subjectAltName=IP:127.0.0.1','-keyout',join(root,'host.key'),'-out',join(root,'host.crt')], stdio:'ignore'
+    number = 0
+    # Reverse the starting engine in alternate blocks to balance startup
+    # effects. Preserve the order and each observation for later inspection.
+    order = []
+    forEvery trial in [1..blocks]
+      indices = if trial % 2 then [0,1,1,0] otherwise [1,0,0,1]
+      forEvery i in indices
+        order.push i
+        number += 1
+        waitForIt check engines[i], root, number, warm[i], fresh[i], enrollment[i]
+    warm: warm.map summary
+    fresh: fresh.map summary
+    enrollment: enrollment.map summary
+    observations: {order, warm, fresh, enrollment}
+  regardless
+    fs.rmSync root, recursive: yes, force: yes
+
+# Both full signed cafes use the same DB and identity. Compare the entire
+# response before timing, then keep the same six-reader workload as baseline.
+menus = (engines, builds, env) ->
+  sessions = []
+  calls = []
+  attempt
+    forEvery engine, i in engines
+      release = builds[i]
+      port = Number waitForIt choosePort()
+      session = engine.traffic port, release.publicKey, env
+      sessions.push session
+      waitForIt session.stage release
+      assert.equal (waitForIt session.promote release.digest).observed, release.digest
+      calls.push request(session.origin)
+    token = waitForIt calls[0] 'POST', '/api/users', 200, nothing, {name:'Paired',email:'paired@example.com',password:randomUUID()}
+    expected = waitForIt calls[0] 'GET', '/api/items', 200, token
+    assert.equal expected.length, 22
+    assert.deepEqual waitForIt calls[1]('GET', '/api/items', 200, token), expected
+    rates = [[],[]]
+    forEvery i in [0,1,1,0,1,0,0,1]
+      send = calls[i]
+      sample = waitForIt series 6, 100, ->
+        rows = waitForIt send 'GET', '/api/items', 200, token
+        assert.equal rows.length, 22
+        assert.equal rows[0]._id, expected[0]._id
+      rates[i].push sample.roundsPerSecond...
+    rates.map (rounds) -> {medianPerSecond: percentile(rounds,0.5), rounds}
+  regardless
+    waitForIt session.stop() forEvery session in sessions
+
+# The only loaded code is from the two explicitly selected trusted builds.
+paired = (reference, original, updated, env) ->
+  engines = loadEngines reference
+  results = {order:['original','updated'], planning: plans(engines)}
+  results.preflight = waitForIt preflights engines
+  results.nginx = waitForIt menus engines, [original, updated], env
+  results
+
+loadEngines = (reference) ->
+  load = (root) ->
+    modules = ['plan','receiver','remote','traffic']
+    Object.assign {}, (require(join(root,'dist/engine',name)) forEvery name in modules)...
+  [load(resolve reference), load(resolve __dirname, '..')]
+
+share {paired, preflights, loadEngines}

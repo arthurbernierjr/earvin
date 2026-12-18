@@ -1,0 +1,748 @@
+# Exercise the actual prompt flow with the two real app manifests, a
+# temporary checkout and a recording SSH transport. Parse every command
+# with Bash in no-execution mode. Never provision a host during this suite.
+grab {test} from 'node:test'
+grab assert from 'node:assert/strict'
+grab fs from 'node:fs'
+grab {join} from 'node:path'
+grab {tmpdir} from 'node:os'
+grab {withProject} from './fixture'
+grab child from 'node:child_process'
+
+# Keep transport assertions separate from the deployment simulation.
+# Stub spawn before loading the CLI module so no SSH executable can run.
+test 'guided deployment keeps credentials off argv and checks the pinned host', (t) ->
+  real = child.spawnSync
+  attempts = []
+  trap = t.mock.method child,'spawnSync',(cmd,args,options) ->
+    if cmd is 'ssh' and options.stdio
+      return {status:0,stdout:Buffer.from('stream')}
+    if cmd is 'ssh'
+      attempts.push {args,options}
+      return {status:1} if attempts.length is 2
+      return {status:1} if attempts.length is 12
+      return {status:attempts.length + (if attempts.length > 12 then 68 otherwise 69)} if attempts.length >= 3
+      return {status:0,stdout:Buffer.from('ok\n')}
+    return {status:1} if cmd is 'tar' and attempts.length is 2
+    real cmd,args,options
+  {guide,ssh,toolchain} = require '../dist/cli/guide'
+  trap.mock.restore()
+  target = {key:'/test identity',ip:'192.0.2.1',user:'ubuntu'}
+  assert.ok toolchain().length > 0
+  assert.equal ssh(target,'probe',"echo 'server'",'hidden'), 'ok'
+  assert.equal attempts[0].options.input,'hidden'
+  assert.ok not attempts[0].args.join(' ').includes 'hidden'
+  assert.ok attempts[0].args.includes 'StrictHostKeyChecking=ask'
+  assert.throws (-> ssh target,'probe','false'),/Stopped at probe/
+  assert.throws (-> toolchain()), /Linux x64/
+  assert.throws (-> ssh target,'issue','false'),/Certificate request/
+  forEvery text in [/Bind your Node/,/public directory/,/never became ready/,/Remove tracked/]
+    assert.throws (-> ssh target,'test','false'),text
+  assert.throws (-> ssh target,'UFW setup','false'),/UFW needs review/
+  assert.match attempts.at(-1).args.at(-1),/SSH_CONNECTION/
+  assert.throws (-> ssh target,'test','false'),/PM2 recovery/
+  assert.throws (-> ssh target,'test','false'),/target changed/
+  assert.throws (-> ssh target,'test','false'),/routing check/
+  assert.throws (-> ssh target,'monitor report','false'),/Stopped at monitor/
+  assert.ok attempts.at(-1).args.includes 'BatchMode=yes'
+  assert.ok attempts.at(-1).args.includes 'StrictHostKeyChecking=yes'
+  assert.equal attempts.at(-1).options.timeout,30000
+  assert.throws (-> ssh target,'stage','false'),/candidate already/
+  assert.throws (-> ssh target,'stage','false'),/version that has never/
+  assert.throws (-> ssh target,'stage','false'),/PM2 could not save/
+  assert.throws (-> ssh target,'backup capture','false'),/Stopped at backup capture/
+  assert.equal ssh(target,'backup capture','capture',nothing,1),''
+  assert.equal ssh(target,'recover','import',{file:__filename}),'stream'
+  home = fs.mkdtempSync join(tmpdir(),'guided-')
+  t.after -> fs.rmSync home,recursive:yes,force:yes
+  root = join home,'project'
+  fs.mkdirSync root
+  key = join home,'identity'
+  fs.writeFileSync key,'test key'
+  git = (args) ->
+    child.execFileSync 'git',['-c','user.name=Earvin','-c','user.email=test@example.invalid','-c','core.hooksPath=/dev/null'].concat(args),cwd:root
+  git ['init','--quiet','-b','main']
+  file = join root,'earvin.mamba'
+  app = (name) -> fs.readFileSync join(__dirname,'../spec',name,'earvin.mamba'),'utf8'
+  original = app 'goat-cafe'
+  manifest = (text) ->
+    fs.writeFileSync file,text
+    git ['add','earvin.mamba']
+    git ['commit','-qm','Review','--allow-empty']
+  block = """
+    hosting:
+      repository: 'team/cafe'
+      database: 'local-postgres'
+      environment: 'generated'
+      exposure: 'private'
+    """
+  insert = (text) -> text.replace '  rollout:', '  ' + block.replaceAll('\n','\n  ') + '\n  rollout:'
+  messages = []
+  operations = []
+  answer = 'ssh-ed25519 AAAA earvin'
+  health = 'Commit ' + 'a'.repeat(40) + '\nPM2 online\nApp ready\nNGINX active\nSite responding'
+  log = ''
+  run = (target,label,command,data) ->
+    parsed = real 'bash',['-n'],input:command
+    assert.equal parsed.status,0,parsed.stderr.toString()
+    assert.equal parsed.stderr.length,0,parsed.stderr.toString()
+    operations.push {label,command,data}
+    return log if label is 'release history'
+    return answer if label is 'read deploy key'
+    return health if label in ['health report','monitor report']
+  inputs = []
+  io =
+    home: home
+    run: run
+    pack: -> 'runtime'
+    read: (kind) ->
+      return ['ns.example.test'] if kind is 'NS'
+      if kind is 'A' then ['192.0.2.1'] otherwise []
+    visit: -> ''
+    say: (value) -> messages.push value
+    ask: -> inputs.shift()
+  invoke = (answers...) ->
+    inputs = answers
+    guide root,[],io
+  host = 'goat.codedysseus.example'
+  address = '192.0.2.1'
+  direct = -> guide 'check',[host],io
+  waitForIt assert.rejects guide('check',['invalid;uname'],io),/domain/
+  waitForIt assert.rejects direct(),/No saved/
+  waitForIt assert.rejects guide(root,['--force'],io),/PATH/
+  manifest original
+  assert.equal waitForIt invoke(),no
+  manifest insert(original).replace('team/cafe','x/$(id)')
+  waitForIt assert.rejects invoke(),/repository/
+  manifest insert original
+  assert.ok waitForIt guide root,['--preview'],io
+  waitForIt assert.rejects invoke('bad-user@localhost',key),/IPv4/
+  waitForIt invoke address,key,'cancel'
+  assert.equal operations.length,0
+  answer = 'unexpected'
+  waitForIt assert.rejects invoke(address,key,host),/public key/
+  answer = 'ssh-ed25519 AAAA earvin'
+  waitForIt invoke address,key,host,'quit'
+  assert.equal operations.length,4
+  assert.ok waitForIt invoke 'deploy@' + address,'~/identity',host,'ready'
+  assert.equal operations.length,9
+  assert.match operations[7].command,/npm run smoke/
+  assert.match operations[7].command,/gitdir/
+  assert.ok operations[7].command.includes 'web pm2 save --force'
+  assert.ok operations[7].command.lastIndexOf('web pm2 save') > operations[7].command.indexOf('mv ready active')
+  assert.ok operations.every (op) -> not op.command.includes 'ufw allow'
+  assert.ok waitForIt direct()
+  assert.ok waitForIt invoke 'check'
+  assert.ok waitForIt invoke 'quit'
+  prior = operations.length
+  assert.ok waitForIt invoke 'update',host
+  assert.equal operations.length,prior + 2
+  # A change to machine policy must not invalidate the saved site ID.
+  withUfw = (setting) -> insert(original).replace("exposure: 'private'","exposure: 'private'\n    ufw: " + setting)
+  manifest withUfw "'yes'"
+  waitForIt assert.rejects invoke('update',host),/Use ufw/
+  manifest withUfw 'yes'
+  waitForIt assert.rejects invoke('update',host),/Unexpected UFW/
+  io.run = (target,label,command,data) ->
+    result = run target,label,command,data
+    if label is 'UFW setup' then 'armed' otherwise result
+  assert.ok waitForIt invoke 'update',host
+  assert.equal operations.at(-4).label,'UFW setup'
+  assert.equal operations.at(-3).label,'UFW verification'
+  manifest withUfw 'no'
+  io.run = run
+  prior = operations.length
+  assert.ok waitForIt invoke 'update',host
+  assert.equal operations.length,prior+2
+  # Both menu choices share the same journal as the direct commands.
+  assert.ok waitForIt invoke 'monitor'
+  assert.ok waitForIt invoke 'incidents'
+  # History is read-only, including the first inspection of a pre-upgrade site.
+  view = (verb) -> guide verb,[host],io
+  waitForIt assert.rejects view('history'),/Unexpected release/
+  log = 'f'.repeat(64) + '\nlive 2026-12-18T01:00:00Z deploy r2 ' + 'a'.repeat(40)
+  assert.ok waitForIt view 'history'
+  assert.equal waitForIt view('rollback'),no
+  valid = log + '\nprevious 2026-12-17T01:00:00Z imported r1 ' + 'b'.repeat(40)
+  log = valid + '\ninvalid'
+  waitForIt assert.rejects view('rollback'),/Invalid release/
+  log = valid
+  assert.ok waitForIt invoke 'history'
+  prior = operations.length
+  assert.ok waitForIt invoke 'rollback','cancel'
+  assert.equal operations.length,prior+1
+  assert.ok waitForIt invoke 'rollback',host
+  assert.equal operations.at(-2).label,'guided rollback'
+  assert.doesNotMatch operations.at(-2).command,/git fetch|pm2 delete|pm2 start|certbot|npm run/
+  assert.match operations.at(-2).command,/127[.]0[.]0[.]1/
+  assert.ok not messages.join('').includes 'f'.repeat(64)
+  {rollback} = require '../dist/cli/ubuntu'
+  forEvery kind in ['static','node']
+    script = rollback host,{id:'a',secure:yes,marker:'a',kind,health:'/healthz'},'c'.repeat(64)
+    assert.equal real('bash',['--norc','-n'],input:script).status,0
+    assert.match script,/--resolve/
+  health = health.replace 'online','down'
+  assert.equal waitForIt direct(),no
+  health = 'invalid'
+  waitForIt assert.rejects direct(),/Unexpected server/
+  manifest insert(original).replace('team/cafe','other/cafe')
+  waitForIt assert.rejects invoke(),/another configuration/
+  profile = join home,'.config','earvin','hosts',host + '.json'
+  assert.equal fs.statSync(profile).mode & 511,384
+  saved = JSON.parse fs.readFileSync profile
+  saved.id = 'unsafe'
+  fs.writeFileSync profile, JSON.stringify saved
+  waitForIt assert.rejects direct(),/Invalid operator/
+  # A nested checkout cannot be fetched as the root of a GitHub project.
+  nested = join root,'nested'
+  fs.mkdirSync nested
+  fs.copyFileSync file,join(nested,'earvin.mamba')
+  git ['add','nested']
+  git ['commit','-qm','Nested']
+  waitForIt assert.rejects guide(nested,[],io),/dedicated Git/
+  todo = insert(app 'todos').replace('local-postgres','external').replace("'private'","'https'")
+  manifest todo
+  waitForIt assert.rejects invoke('bad@host',key),/IPv4/
+  waitForIt assert.rejects invoke(address,key),/External PostgreSQL/
+  manifest todo.replace('generated','.env.production')
+  waitForIt assert.rejects invoke(address,key),/Ignore/
+  fs.writeFileSync join(root,'.gitignore'),'.env*\n'
+  git ['add','.gitignore']
+  git ['commit','-qm','Ignore local credentials']
+  envPath = join root,'.env.production'
+  fs.writeFileSync envPath,'NODE_OPTIONS=bad'
+  waitForIt assert.rejects invoke(address,key),/unique unquoted/
+  secret = 'private-fixture-'.repeat 3
+  fs.writeFileSync envPath,'SECRET=' + secret + '\n'
+  waitForIt assert.rejects invoke(address,key),/Incomplete/
+  fs.writeFileSync envPath,'SECRET=' + secret + '\nKOFU_SESSION_KEY=' + 'b'.repeat(32) + '\nPOSTGRES_URI=postgresql://local.invalid/test'
+  waitForIt invoke address,key,''
+  waitForIt assert.rejects invoke(address,key,'bad;echo'),/email/
+  health = 'Commit ' + 'b'.repeat(40) + '\nPM2 online\nApp ready\nNGINX active\nSite responding'
+  waitForIt invoke address,key,'ops@example.test','todos.earvin.test','ready'
+  assert.match operations.at(-2).command,/certbot certonly/
+  assert.ok operations.at(-3).data.includes secret
+  assert.ok not operations.some (step) -> step.command.includes secret
+  assert.ok not messages.join(' ').includes secret
+
+  # The static preset needs neither a Git checkout nor a deploy key.
+  # Confirm the interactive menu can exit before attempting any work.
+  fs.writeFileSync file,'''
+    # Public test site. The machine address, SSH key path and operator profile
+    # stay outside this file. A private listener can be reached through SSH.
+    website =
+      preset: 'static'
+      name: 'spoon-knife'
+      production:
+        origin: 'https://spoon.earvin.test'
+        branch: 'main'
+      hosting:
+        access: 'public'
+        repository: 'octocat/Spoon-Knife'
+        commit: 'd0dd1f61b33d64e29d8bc1372a94ef6a2fee76a9'
+        exposure: 'private'
+    share website
+    '''
+  io.menu = yes
+  before = operations.length
+  waitForIt invoke 'Review only'
+  assert.equal operations.length,before
+  fs.copyFileSync join(home,'.config/earvin/hosts/todos.earvin.test.json'),join(home,'.config/earvin/hosts/z-copy.test.json')
+  waitForIt invoke 'Use server for todos.earvin.test','cancel'
+  assert.equal operations.length,before
+  health = health.replace 'App ready','App missing assets'
+  ok = waitForIt invoke 'Connect Ubuntu or add a site',address,key,'spoon.earvin.test'
+  assert.equal ok,no
+  assert.equal operations.length,before + 3
+  assert.match operations.at(-2).command,/disable_symlinks on/
+  assert.ok not operations.at(-2).command.includes 'pm2 start'
+  assert.match operations.at(-2).command,/https:\/\/github.com\/octocat/
+  assert.ok not operations[before].command.includes 'ssh-keygen'
+  assert.ok messages.at(-1).includes 'index.html'
+  tty = child.spawnSync 'script',['-qec',"node #{join(__dirname,'../dist/cli/earvin.js')} . --preview",'/dev/null'],cwd:root,encoding:'utf8'
+  assert.match tty.stdout,/DEPLOYMENT CONSOLE/
+  assert.equal tty.status,0
+
+# Exercise stdin, EOF, unsupported presets and the directory shorthand
+# through the real compiled CLI, never through an SSH transport.
+test 'folder CLI previews offline and cancels safely on closed input', ->
+  withProject ({root,run,commit}) ->
+    assert.match run([root,'--preview']),/Signed project/
+    assert.match run(['.'],1),/hosting/
+    file = join root,'earvin.mamba'
+    block = "  hosting:\n    repository: 'team/cafe'\n    database: 'local-postgres'\n    environment: 'generated'\n    exposure: 'private'\n"
+    fs.writeFileSync file,fs.readFileSync(file,'utf8').replace('  rollout:',block + '  rollout:')
+    commit()
+    assert.match run(['.'],1),/Input closed/
+    result = child.spawnSync process.execPath,[join(__dirname,'../dist/cli/earvin.js'),'.'],{cwd:root,input:'bad\n/key\n',encoding:'utf8'}
+    assert.match result.stderr,/IPv4/
+    assert.match run(['check','bad'],1),/domain/
+    assert.match run(['.','--preview']),/PM2/
+    fs.mkdirSync join(root,'site')
+    fs.copyFileSync file,join(root,'site/earvin.mamba')
+    assert.match run(['site','--preview']),/PM2/
+
+# Try the two production-shaped repositories with only a destination.
+# Preview must stay offline. An incomplete project must stop before asking
+# for SSH, and a complete application must reach the login prompt.
+test 'Kofu and Wardell are inferred from the locked app and its entry points', ->
+  forEvery folder in ['goat-cafe','todos']
+    exercise = ({root,run,commit}) ->
+      file = join root,'earvin.mamba'
+      compact = "app =\n  origin: 'https://shop.example.com'\n  repository: 'team/shop'\nshare app"
+      fs.writeFileSync file,compact
+      commit()
+      preview = -> run ['.','--preview']
+      summary = preview()
+      assert.match summary,/Kofu \+ Wardell detected/
+      assert.match summary,/team\/shop · NGINX · private/
+      assert.match summary,/seed PostgreSQL once/
+      assert.match run(['.'],1),/Server IP/
+      # A deliberately chosen custom recipe outranks framework discovery.
+      fs.writeFileSync file,compact.replace('share app',"  recipe: 'custom-api'\n  base: 'node'\nshare app")
+      commit()
+      assert.match run(['.'],1),/Custom · custom-api[\s\S]*Server IP/
+      fs.writeFileSync file,compact.replace('share app',"  branch: 'stable'\n  access: 'deploy-key'\n  exposure: 'https'\nshare app")
+      assert.match preview(),/stable[\s\S]*Public HTTPS/
+      fs.writeFileSync file,compact.replace('share app',"  database: 'sqlite'\nshare app")
+      assert.match run(['.','--preview'],1),/reference recipe/
+      fs.writeFileSync file,compact.replace('shop.example.com','shop.example.com/private')
+      assert.match run(['.','--preview'],1),/origin/
+      fs.writeFileSync file,compact
+      fs.writeFileSync join(root,'client.mamba'),''
+      assert.match run(['.','--preview'],1),/Empty Kofu/
+      manifest = join root,'package.json'
+      pkg = JSON.parse fs.readFileSync manifest
+      pkg.scripts.start = 'node server.js'
+      fs.writeFileSync manifest,JSON.stringify pkg
+      assert.match run(['.','--preview'],1),/standard Wardell/
+      delete pkg.dependencies['@codecomeup/wardell']
+      delete pkg.dependencies['@codecomeup/kofu']
+      fs.writeFileSync manifest,JSON.stringify pkg
+      assert.match run(['.','--preview'],1),/custom deployment/
+      fs.writeFileSync manifest,'{}'
+      assert.match run(['.','--preview'],1),/custom deployment/
+    withProject exercise,'sha1',folder
+
+# Exercise every maintained recipe and both kinds of named overrides.
+# Parse the same strings users edit, then inspect the commands Ubuntu
+# will receive. Invalid combinations have to stop before SSH.
+test 'recipes separate framework conventions, app scripts and database choices', (t) ->
+  {readManifest} = require '../dist/engine/manifest'
+  {recognize} = require '../dist/cli/recipes'
+  {release} = require '../dist/cli/ubuntu'
+  {guide} = require '../dist/cli/guide'
+  root = fs.mkdtempSync join(tmpdir(),'recipes-')
+  t.after -> fs.rmSync root,recursive:yes,force:yes
+  save = (dependencies,scripts) -> fs.writeFileSync join(root,'package.json'),JSON.stringify {dependencies,scripts}
+  source = (options) -> "app =\n  origin: 'https://shop.example.com'\n  repository: 'team/shop'\n  " + options + "\nshare app"
+  parse = (options) -> recognize root,{},readManifest(source(options),yes).destination
+  show = (options) ->
+    fs.writeFileSync join(root,'earvin.mamba'),source options
+    lines = []
+    assert.ok waitForIt guide root,['--preview'],{home:root,say:(line) -> lines.push line}
+    lines.join '\n'
+  render = (config) -> release config,'abc','id','abc',config.preset
+  save {'@codecomeup/kofu':'2'}, {build:'kofu build',start:'node dist/main.js'}
+  assert.equal parse("branch: 'main'").recipe,'kofu'
+  assert.match waitForIt show("ufw: yes\n  exposure: 'https'"),/TCP 22, 80, 443/
+  assert.match waitForIt show("recipe: 'static'\n  ufw: no"),/leave existing settings/
+  assert.doesNotMatch waitForIt show("recipe: 'static'\n  ufw: yes"),/PM2/
+  assert.throws (-> parse "ufw: 'no'"),/Use ufw/
+  assert.match waitForIt show("recipe: 'kofu'"),/Persistent Kofu/
+  assert.match render(parse("recipe: 'kofu'")),/KOFU_ORIGIN/
+  assert.throws (-> parse "recipe: 'kofu'\n  secrets: ['KOFU_SESSION_KEY']"),/session settings/
+  assert.throws (-> parse "recipe: 'wardell'"),/dependency/
+  assert.throws (-> parse "recipe: 'other'"),/base/
+  assert.throws (-> parse "recipe: 'kofu'\n  base: 'node'"),/base/
+  save {'@codecomeup/wardell':'2'}, {start:'wardell start'}
+  api = parse "branch: 'main'"
+  assert.equal api.recipe,'wardell'
+  assert.match render(api),/POSTGRES_URI/
+  assert.equal api.health,'/_wardell/ready'
+  assert.match waitForIt show("recipe: 'wardell'\n  database: 'sqlite'"),/sqlite/
+  assert.match render(parse("recipe: 'wardell'\n  database: 'sqlite'")),/SQLITE_FILE=/
+  assert.match waitForIt show("recipe: 'wardell'\n  database: 'mongodb'"),/MONGO_URI/
+  assert.deepEqual parse("recipe: 'wardell'\n  database: 'mongodb'\n  secrets: ['MONGO_URI']").secrets,['MONGO_URI']
+  assert.throws (-> parse "recipe: 'wardell'\n  database: 'none'"),/Choose postgres/
+  assert.throws (-> parse "recipe: 'wardell'\n  secrets: ['MONGO_URI']"),/one database/
+  save {'@codecomeup/kofu':'2','@codecomeup/wardell':'2'}, {build:'wardell build',start:'wardell start'}
+  assert.match render(parse("recipe: 'kofu-wardell'")),/WARDELL_KOFU=yes/
+  save {mambascript:'2'}
+  assert.throws (-> parse "recipe: 'mambascript'"),/Missing npm script/
+  save {mambascript:'2'}, {start:'mamba server.mamba',build:'mamba build.mamba'}
+  assert.equal parse("recipe: 'mambascript'").build,'build'
+  assert.match render(parse("recipe: 'node'\n  entry: 'main.js'")),/main.js/
+  assert.match render(parse("recipe: 'static'")),/public[.]XXXXXXXX/
+  assert.throws (-> parse "recipe: 'static'\n  build: 'build'"),/public build/
+  assert.throws (-> parse "recipe: 'static'\n  database: 'postgres'"),/static website/
+  assert.throws (-> parse "recipe: 'node'\n  output: 'server'"),/output/
+  assert.match waitForIt show("recipe: 'gallery'\n  base: 'static'\n  output: 'public'"),/Custom · gallery/
+  assert.match render(parse("recipe: 'video'\n  base: 'node'\n  start: 'serve'")),/run serve/
+  result = child.execFileSync process.execPath,[join(__dirname,'../dist/cli/earvin.js'),'recipes'],encoding:'utf8'
+  assert.match result,/Kofu \+ Wardell[\s\S]*Plain MambaScript[\s\S]*Static website/
+
+# Type real arrow-key sequences into the presentation layer, check all
+# three cancellation paths and verify that a masked answer stays private.
+test 'menu wraps, edits and restores the terminal on cancellation', ->
+  {display} = require '../dist/cli/screen'
+  transcript = ''
+  mode = no
+  input =
+    setRawMode: (enabled) -> mode = enabled
+    iterator: ->
+      next: -> if keys.length then {value:keys.shift()} otherwise {done:yes}
+      return: -> nothing
+  output = {write:(chunk) -> transcript += chunk}
+  {ask,say} = display input,output
+  keys = ['\x1b[A','x','\x1b[B','\x1b[B','\r']
+  assert.equal waitForIt ask('Choose',['check','update','quit']),'update'
+  keys = ['hidden-value','\x7f','\n']
+  assert.equal waitForIt ask('Private',nothing,yes),'hidden-valu'
+  assert.ok not transcript.includes 'hidden-value'
+  keys = ['\t','visible','\r']
+  assert.equal waitForIt ask('Answer'),'visible'
+  say 'App ready\nPM2 down\nCommit'
+  forEvery key in ['\x03','\x04','\x1b']
+    keys = [key]
+    waitForIt assert.rejects ask('Stop'),/Cancelled/
+    assert.equal mode,no
+  waitForIt assert.rejects ask('EOF'),/Cancelled/
+
+# Only flat regular public assets may be served. A missing image is
+# visible even if the server answered the home page successfully.
+test 'static PM2 listener withholds private files and detects missing images', (t) ->
+  {choosePort} = require './acceptance/runtime'
+  {once} = require 'node:events'
+  {setTimeout: sleep} = require 'node:timers/promises'
+  home = fs.mkdtempSync join(tmpdir(),'public-assets-')
+  t.after -> fs.rmSync home,recursive:yes,force:yes
+  entry = join __dirname,'../dist/cli/site.js'
+  assert.notEqual child.spawnSync(process.execPath,[entry],cwd:home).status,0
+  fs.writeFileSync join(home,'index.html'),'<img src="lost.gif">'
+  fs.writeFileSync join(home,'.env'),'fixture'
+  fs.mkdirSync join(home,'images')
+  fs.writeFileSync join(home,'images','icon.png'),'image'
+  fs.symlinkSync 'images',join(home,'styles')
+  fs.symlinkSync '.env',join(home,'linked.html')
+  port = waitForIt choosePort()
+  env = Object.assign {},process.env,{PORT:port}
+  worker = child.spawn process.execPath,[entry],{env,cwd:home}
+  url = 'http://127.0.0.1:' + port
+  attempt
+    forEvery index in [1..100]
+      attempt
+        reply = waitForIt fetch url + '/_wardell/ready'
+        break
+      onFail
+        waitForIt sleep 20
+    assert.deepEqual waitForIt reply.json(),{ready:yes,incomplete:yes}
+    forEvery name in ['.git/config','.env','linked.html','earvin.mamba','lost.gif']
+      assert.equal (waitForIt fetch url + '/' + name).status,404
+    assert.equal (waitForIt fetch url + '/images/icon.png').status,200
+    assert.equal (waitForIt fetch url + '/styles/icon.png').status,404
+    assert.equal (waitForIt fetch url + '/?test').status,200
+    assert.equal (waitForIt fetch url,method:'POST').status,404
+  regardless
+    done = once worker,'exit'
+    worker.kill 'SIGTERM'
+    waitForIt done
+
+# Stub only the DNS resolver and curl boundary. Verify operator messages,
+# private address handling, the nearest parent and common live failures.
+test 'public DNS guidance distinguishes delegation, conflicts, cache and transport failures', (t) ->
+  {Resolver} = require 'node:dns/promises'
+  {inspect,visit,lookup} = require '../dist/cli/dns'
+  host = 'www.example.co.uk'
+  ip = '192.0.2.2'
+  calls = []
+  lines = []
+  say = (line) -> lines.push line
+  target = {names:[host],ip,expected:['ns1.example.net']}
+  data = {A:[ip],NS:['NS1.Example.Net.'],AAAA:[],CNAME:[]}
+  resolver = (name,kind) ->
+    calls.push name
+    if kind is 'NS' and name isnt 'example.co.uk' then [] otherwise data[kind]
+  t.mock.method Resolver.prototype,'resolve',resolver
+  assert.ok waitForIt inspect target,say,no
+  assert.ok lines.join(' ').includes 'A    www '
+  assert.ok not lines.join(' ').includes ip
+  assert.ok not calls.includes 'co.uk'
+  forEvery code in ['ENODATA','ENOTFOUND','ETIMEOUT']
+    failed = {resolve: -> panic Object.assign(make Error('dns'),{code})}
+    result = waitForIt lookup failed,'A',host
+    assert.deepEqual result,if code is 'ETIMEOUT' then nothing otherwise []
+  read = (kind) -> data[kind]
+  data.A = ['192.0.2.3']
+  data.AAAA = ['2001:db8::1']
+  data.CNAME = ['old.example.net']
+  assert.equal waitForIt inspect(target,say,yes,yes,read),no
+  forEvery word in ['AAAA','CNAME','mismatch','Nameservers differ',ip,'unverified']
+    assert.ok lines.join(' ').includes word
+  data.NS = []
+  data.A = []
+  data.AAAA = []
+  data.CNAME = []
+  assert.equal waitForIt inspect(target,say,no,no,read),no
+  assert.ok lines.join(' ').includes 'A record missing'
+  forEvery kind in ['NS','A','AAAA','CNAME']
+    data = {A:[ip],NS:['ns1.example.net'],AAAA:[],CNAME:[]}
+    data[kind] = nothing
+    assert.equal waitForIt inspect(target,say,no,no,read),no
+  data.CNAME = []
+  assert.equal waitForIt inspect(target,say,yes,no,read,-> 'TLS failed'),no
+  assert.ok lines.join(' ').includes 'TLS failed'
+  marker = 'aabb'
+  out = (status,stdout = '') ->
+    visit host,ip,marker,(cmd,args) ->
+      assert.equal cmd,'curl'
+      assert.ok not args.includes '--insecure'
+      {status,stdout}
+  forEvery [code,reason] in [[6,'resolve'],[7,'firewall'],[28,'firewall'],[35,'TLS'],[60,'TLS'],[1,'curl']]
+    assert.ok out(code).includes reason
+  assert.match out(0,'200 elsewhere'),/address/
+  assert.match out(0,'200 ' + ip),/virtual host/
+  header = 'X-Earvin-Route: aabb\r\n\r\n'
+  assert.match out(0,header + '502 ' + ip),/HTTP error/
+  assert.equal out(0,header + '200 ' + ip),''
+  t.mock.method child,'spawnSync',-> {status:0,stdout:'200 ' + ip}
+  assert.equal visit(host,ip,nothing),''
+
+# A deployed legacy profile still has the original ports. New sites must
+# receive independent Git and PM2 homes, named vhosts and TLS routes.
+test 'shared machine keeps paths disjoint and rejects malformed names before SSH', (t) ->
+  {guide} = require '../dist/cli/guide'
+  {layout,markerFor,status,publish,release} = require '../dist/cli/ubuntu'
+  home = fs.mkdtempSync join(tmpdir(),'sites-')
+  t.after -> fs.rmSync home,recursive:yes,force:yes
+  host = 'example.com'
+  marker = markerFor host
+  assert.notEqual layout(marker).web,layout(markerFor('b.example.com')).web
+  assert.match status(host,no,'abc'),/18082/
+  assert.match publish(host,yes,'',missing,[host]),/earvin_site/
+  assert.match release({production:{},hosting:{},preset:'static'},'abc','abc'),/earvin-web/
+  folder = join home,'.config/earvin/hosts'
+  fs.mkdirSync folder,recursive:yes
+  key = join home,'key'
+  fs.writeFileSync key,'fixture'
+  file = join folder,host + '.json'
+  ip = '192.0.2.4'
+  profile = {user:'ubuntu',ip,key,id:'c'.repeat(64)}
+  check = (fields) ->
+    fs.writeFileSync file,JSON.stringify Object.assign({},profile,fields)
+    guide 'check',[host],io
+  io =
+    home:home
+    menu:yes
+    say: -> yes
+    ask: -> answers.shift()
+    run: -> 'Commit ' + 'a'.repeat(40) + '\nPM2 online\nApp ready\nNGINX active\nSite responding'
+  assert.ok waitForIt check {}
+  previous = io.run
+  io.run = -> panic make Error 'transport failed'
+  waitForIt assert.rejects check({}),/transport failed/
+  io.read = -> []
+  assert.equal waitForIt check({secure:yes}),no
+  io.run = previous
+  waitForIt assert.rejects check({marker:'oops'}),/Saved route/
+  waitForIt assert.rejects check({names:['other.net']}),/Wrong saved/
+  waitForIt assert.rejects check({names:[host,host]}),/distinct/
+  waitForIt assert.rejects check({names:[host,'*.test.net']}),/lowercase/
+  waitForIt assert.rejects check({names:[host,42]}),/lowercase/
+  waitForIt assert.rejects check({names:'oops'}),/distinct/
+  waitForIt assert.rejects check({names:[host,'a'.repeat(255)]}),/lowercase/
+  waitForIt assert.rejects check({names:Array(21).fill(host)}),/distinct/
+  fs.unlinkSync file
+  fs.writeFileSync join(home,'earvin.mamba'),"""
+    website =
+      preset: 'static'
+      name: 'trial'
+      production:
+        origin: 'https://example.com'
+        branch: 'main'
+      hosting:
+        aliases: ['www.example.com']
+        nameservers: ['ns.provider.com']
+        access: 'public'
+        repository: 'example/sample'
+        commit: '#{'a'.repeat(40)}'
+        exposure: 'https'
+    share website
+    """
+  io.read = -> []
+  forEvery choice in ['Cancel','Show A record value here','Keep IP hidden']
+    answers = ['Connect Ubuntu or add a site',ip,key,choice]
+    assert.equal waitForIt guide(home,[],io),choice is 'Cancel'
+
+# Exercise generic presets through the actual manifest parser and guided
+# control flow. The transport records shell syntax and separates SSH stdin.
+test 'Node projects own their scripts, readiness and ignored runtime secrets', (t) ->
+  {guide} = require '../dist/cli/guide'
+  {readManifest} = require '../dist/engine/manifest'
+  {readSecrets,validateKeys} = require '../dist/cli/runtime-settings'
+  home = fs.mkdtempSync join(tmpdir(),'node-app-')
+  t.after -> fs.rmSync home,recursive:yes,force:yes
+  root = join home,'checkout'
+  fs.mkdirSync root
+  git = (args...) -> child.execFileSync 'git',args,{cwd:root}
+  git 'init','-qb','main'
+  file = join root,'earvin.mamba'
+  path = join root,'secrets.mamba'
+  identity = join home,'identity'
+  fs.writeFileSync identity,'fixture'
+  host = 'sample.earvin.test'
+  server = """
+    service =
+      preset: 'node'
+      name: 'sample'
+      production:
+        origin: 'https://sample.earvin.test'
+        branch: 'main'
+      hosting:
+        access: 'public'
+        repository: 'owner/sample'
+        exposure: 'private'
+      start: 'serve:prod'
+      build: 'compile'
+      health: '/api/health'
+      secrets: ['API_KEY','DATABASE_URL']
+    share service
+    """
+  config = readManifest server,yes
+  short = server.slice(0,server.indexOf('  start:')) + 'share service'
+  assert.equal readManifest(short,yes).health,'/'
+  # A spread before the preset must not be evaluated or evade key checks.
+  assert.throws (-> readManifest "app = {defaults..., preset: 'node'}\nshare app",yes),/Only literal keys/
+  forEvery text in [server.replace('serve:prod','serve;id'),server.replace('api/health','../health'),server.replace('node','static'),server.replace('start:',"entry: 'index.js'\n  start:"),server.replace('start:',"output: 'dist'\n  start:"),short.replace('node','static').replace('share service',"  build: 'build'\nshare service")]
+    assert.throws (-> readManifest text,yes),/earvin.mamba/
+  forEvery keys in [['PORT'],['NODE_OPTIONS'],['NPM_CONFIG_USERCONFIG'],['X','X'],Array(129).fill('KEY')]
+    assert.throws -> validateKeys keys
+  assert.equal readSecrets(home,[]).length,0
+  fs.writeFileSync path,'nothing'
+  assert.throws (-> readSecrets(root,config.secrets)),/gitignore/
+  fs.writeFileSync join(root,'.gitignore'),'/secrets.mamba\n'
+  git 'add','-f','secrets.mamba'
+  assert.throws (-> readSecrets(root,config.secrets)),/untracked/
+  git 'rm','-q','--cached','secrets.mamba'
+  value = 'fixture-private#5 +$?='
+  forEvery body in ["secrets = {1: 'invalid'}\nshare secrets","other = {}\nshare other","secrets = 42\nshare secrets","secrets = {API_KEY: 'only'}\nshare secrets","secrets = {TOKEN: 'invalid'}\nshare secrets","secrets = {API_KEY: ''}\nshare secrets","secrets = {API_KEY: require('fs')}\nshare secrets","secrets = {API_KEY: 'a\\nb'}\nshare secrets","secrets = {API_KEY: 'bad\"\\'quote'}\nshare secrets","secrets = {API_KEY: 'unterminated"]
+    fs.writeFileSync path,body
+    assert.throws (-> readSecrets(root,config.secrets)),/Invalid secrets.mamba/
+  write = (token) -> fs.writeFileSync path,"secrets =\n  API_KEY: '#{token}'\n  DATABASE_URL: \"it's fine\"\nshare secrets"
+  write value
+  fs.writeFileSync file,server
+  git 'add','.'
+  git '-c','user.name=Fixture','-c','user.email=test@example.invalid','commit','-qm','test'
+  calls = []
+  reports = []
+  io =
+    home:home
+    ask: -> answers.shift()
+    say: (text) -> reports.push text
+    pack: -> Buffer.alloc 0
+    run: (target,label,command,input) ->
+      result = child.spawnSync 'bash',['-n'],input:command
+      assert.equal result.status,0
+      calls.push {label,command,input}
+      if label is 'health report'
+        return 'Commit ' + 'a'.repeat(40) + '\nPM2 online\nApp ready\nNGINX active\nSite responding'
+  assert.ok waitForIt guide root,['--preview'],io
+  answers = ['ubuntu@192.0.2.2',identity,host]
+  assert.ok waitForIt guide root,[],io
+  op = calls.at -2
+  assert.ok op.input.includes value
+  assert.ok not JSON.stringify(reports).includes value
+  assert.ok not op.command.includes value
+  assert.ok not op.command.includes '_wardell/ready'
+  assert.ok not op.command.includes 'run smoke'
+  assert.match op.command,/npm run compile/
+  assert.match op.command,/run serve:prod/
+  assert.match op.command,/api\/health/
+  write 'changed'
+  answers = ['update',host]
+  assert.ok waitForIt guide root,[],io
+  assert.ok calls.at(-2).input.includes 'changed'
+  profile = join home,'.config','earvin','hosts',host + '.json'
+  info = JSON.parse fs.readFileSync profile
+  info.health = '/;unsafe'
+  fs.writeFileSync profile,JSON.stringify info
+  waitForIt assert.rejects guide('check',[host],io),/health path/
+  fs.writeFileSync file,short.replace('share service',"  entry: 'src/server.js'\nshare service")
+  assert.ok waitForIt guide root,['--preview'],io
+  {release,status} = require '../dist/cli/ubuntu'
+  cfg = readManifest fs.readFileSync(file,'utf8'),yes
+  cmd = release cfg,'test','abc','123','node'
+  assert.match cmd,/src\/server.js/
+  assert.match release(readManifest(short,yes),'test','abc','123','node'),/-- run start/
+  assert.match status(host,no,'abc','123','static'),/Static files/
+  raw = short.replace('node','static').replace('share service',"  output: 'dist'\n  build: 'build'\nshare service")
+  assert.match release(readManifest(raw,yes),'test','abc','123','static'),/npm run build/
+  fs.writeFileSync file,raw.replace("exposure: 'private'","exposure: 'private'\n    commit: '" + 'b'.repeat(40) + "'")
+  disabled = readManifest fs.readFileSync(file,'utf8'),yes
+  {digest} = require '../dist/engine/source'
+  info.id = digest JSON.stringify [disabled.name,host,disabled.hosting.repository,'private',missing,missing,'public']
+  delete info.kind
+  delete info.health
+  fs.writeFileSync profile,JSON.stringify info
+  answers = ['update']
+  waitForIt assert.rejects guide(root,[],io),/older listener/
+  fs.writeFileSync file,fs.readFileSync(file,'utf8').replace("  output: 'dist'\n  build: 'build'\n",'')
+  answers = ['update',host]
+  assert.ok waitForIt guide root,[],io
+  assert.equal calls.at(-3).label,'install static listener'
+
+# Run the exact firewall programs in Bash against disposable command
+# doubles. No privilege, packet-filter access or server is involved.
+test 'UFW enrollment preserves other services and requires a fresh login', (t) ->
+  {firewall,confirmFirewall} = require '../dist/cli/ubuntu'
+  folder = fs.mkdtempSync join(tmpdir(),'earvin-firewall-')
+  t.after -> fs.rmSync folder,recursive:yes,force:yes
+  fs.writeFileSync join(folder,'os'),'ID=ubuntu\n'
+  fs.writeFileSync join(folder,'defaults'),'IPV6=yes\nDEFAULT_INPUT_POLICY="DROP"\nDEFAULT_FORWARD_POLICY="DROP"\nDEFAULT_OUTPUT_POLICY="ACCEPT"\n'
+  doubles = '''
+    ufw() {
+      case "$1" in
+        status) echo "Status: $mode"; echo "Default: deny (incoming), allow (outgoing)"; echo "$rules" ;;
+        show) echo "(None)" ;;
+        *) echo "$*" >&2 ;;
+      esac
+    }
+    apt-get() { exit 91; }
+    nft() { :; }
+    iptables() { printf '%s\\n' '-P INPUT ACCEPT' '-P FORWARD ACCEPT' '-P OUTPUT ACCEPT'; }
+    ip6tables() { iptables; }
+    ss() { echo "tcp LISTEN 0 12 *:$listener *:*"; }
+    systemd-run() { echo "timer $*" >&2; touch armed; }
+    systemctl() {
+      case "$1" in
+        is-active) test -f armed ;;
+        is-enabled) return 0 ;;
+        stop) echo "confirmed" >&2; unlink armed ;;
+        *) exit 91 ;;
+      esac
+    }
+    '''
+  run = (script,mode,listener,rules) ->
+    text = script.replaceAll('/etc/default/ufw','defaults').replace('/etc/os-release','os').replace('/run/earvin-sites.lock','lock')
+    child.spawnSync 'bash',['--norc','-euo','pipefail','-c',doubles + '\n' + text],cwd:folder,encoding:'utf8',env:{mode,listener,rules,PATH:'/usr/bin:/bin'}
+  blocked = run firewall(yes),'inactive','8080',''
+  assert.equal blocked.status,77
+  assert.equal blocked.stderr,''
+  active = run firewall(yes),'active','22',''
+  assert.equal active.stdout.trim(),'existing'
+  assert.equal active.stderr,''
+  assert.equal run(confirmFirewall(yes,no),'active','22','').status,77
+  forEvery secure in [no,yes]
+    enabled = run firewall(secure),'inactive','22',''
+    assert.equal enabled.status,0,enabled.stderr
+    assert.equal enabled.stdout.trim(),'armed'
+    assert.ok enabled.stderr.indexOf('allow 22/tcp') < enabled.stderr.indexOf('timer --unit')
+    assert.ok enabled.stderr.indexOf('timer --unit') < enabled.stderr.indexOf('--force enable')
+    assert.equal enabled.stderr.includes('allow 80/tcp'),secure
+    assert.equal enabled.stderr.includes('allow 443/tcp'),secure
+    assert.equal run(firewall(secure),'active','22','').status,77
+    assert.equal run(confirmFirewall(secure,yes),'inactive','22','').status,77
+    assert.ok fs.existsSync join(folder,'armed')
+    verified = run confirmFirewall(secure,yes),'active','22','80/tcp  ALLOW IN  Anywhere # Web\n443/tcp  ALLOW IN  Anywhere'
+    assert.equal verified.status,0,verified.stderr
+    assert.match verified.stderr,/confirmed/

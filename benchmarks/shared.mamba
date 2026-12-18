@@ -1,0 +1,40 @@
+# Measure a complete pair of authenticated reads. Each client waits for
+# both applications. Count a pair only after checking both responses.
+# Use the shared HTTPS rehearsal's two hosts with one cafe account and
+# one twenty-task board. Run each host alone and then both concurrently
+# with the same three readers per app. Return the paired action so the
+# status benchmark can repeat it while the operator checks site health.
+grab assert from 'node:assert/strict'
+grab {randomUUID} from 'node:crypto'
+grab {writeFileSync} from 'node:fs'
+grab {series} from './series'
+grab {request} from '../tests/acceptance/contract'
+grab {viewer} from '../tests/acceptance/tasks'
+
+measure = (cafe, tasks) ->
+  call = request cafe
+  token = waitForIt call 'POST','/api/users',200,nothing,{name:'Lunch',email:"#{randomUUID()}@example.com",password:randomUUID()}
+  board = waitForIt viewer tasks
+  forEvery index in [1..20]
+    item = waitForIt board 'addTodo', title: "Lunch #{index}"
+  dishes = ->
+    rows = waitForIt call 'GET','/api/items',200,token
+    assert.equal rows.length, 22
+    assert.equal rows[0].name, 'Hamburger'
+    assert.equal rows[0].price, 5.95
+  todos = ->
+    rows = waitForIt board 'listTodos'
+    assert.equal rows.length, 20
+    assert.ok rows.some (row) -> row.id is item.id and row.title is 'Lunch 20'
+  combined = -> Promise.all [dishes(), todos()]
+  # The sequential controls hold per-app concurrency at three. In the
+  # joint workload there can be three reads in flight per application.
+  result = {}
+  result.cafeOnly = waitForIt series 3, 100, dishes
+  result.todoOnly = waitForIt series 3, 100, todos
+  result.pairs = waitForIt series 3, 100, combined
+  writeFileSync 'artifacts/https/shared-phase-16.json', JSON.stringify(result,nothing,2) + '\n'
+  present 'Verified pairs/s', result.pairs.medianPerSecond
+  combined
+
+share {measure}

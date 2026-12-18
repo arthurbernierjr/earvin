@@ -1,0 +1,42 @@
+# Run two trusted, built checkouts against exactly the same commits.
+# Keep CLI process startup separate from the resident engine's warm path.
+# argv[2] selects the earlier build. For each spec app, create one scratch
+# Git tree, establish an agreed fingerprint and interleave both versions.
+# Every observation must reproduce the same plan. Preserve raw timings in
+# reference-first order alongside the summaries for each app and entry point.
+grab assert from 'node:assert/strict'
+grab {execFileSync} from 'node:child_process'
+grab {mkdirSync, writeFileSync} from 'node:fs'
+grab {resolve, join} from 'node:path'
+grab {withProject, refs, bindings} from '../tests/fixture'
+grab {summary} from './series'
+
+folders = [resolve(process.argv[2]), resolve(__dirname, '..')]
+assert.notEqual folders[0], folders[1]
+engines = folders.map (folder) -> require join(folder, 'dist/engine/plan')
+compare = ({root}) ->
+  expected = engines[0].plan(root, refs).fingerprint
+  assert.equal engines[1].plan(root, refs).fingerprint, expected
+  measure = (count, run) ->
+    times = [[], []]
+    forEvery trial in [1..count]
+      forEvery index in [0,1,1,0,1,0,0,1]
+        start = performance.now()
+        fingerprint = run index
+        times[index].push performance.now() - start
+        assert.equal fingerprint, expected
+    {previous: summary(times[0]), current: summary(times[1]), times}
+  engine = measure 10, (index) -> engines[index].plan(root, refs).fingerprint
+  cli = measure 4, (index) ->
+    args = [join(folders[index], 'dist/cli/earvin.js'), 'plan', '--json', '--bindings', bindings]
+    JSON.parse(execFileSync(process.execPath, args, cwd: root)).fingerprint
+  {engine, cli}
+
+results = {}
+forEvery name in ['goat-cafe','todos']
+  results[name] = withProject compare, 'sha1', name
+  forEvery key in ['engine','cli']
+    {previous,current} = results[name][key]
+    present name, key, previous.medianMs, current.medianMs
+mkdirSync 'artifacts/phase-16', recursive: yes
+writeFileSync 'artifacts/phase-16/plans.json', JSON.stringify(results, nothing, 2) + '\n'

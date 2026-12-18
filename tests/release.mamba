@@ -1,0 +1,235 @@
+# The cafe fixture installs a development tool for its isolated tests and
+# leaves a secret and stale bundle in the checkout. Inspect the unpacked
+# release for leaks, then run layout.js from that tree to reproduce the
+# signed model fingerprint. A separate factory that prints extra text must
+# fail the build before the signer creates an archive.
+#
+# Corrupt raw bytes to check digest and signature failures. Re-sign altered
+# payloads with the fixture key to reach the runtime, path and content checks.
+# Verify that a rejected extraction leaves no partial tree and that an
+# existing destination survives a second unpack attempt.
+grab {test} from 'node:test'
+grab assert from 'node:assert/strict'
+grab fs from 'node:fs'
+grab {join} from 'node:path'
+grab {gzipSync} from 'node:zlib'
+grab {execFileSync} from 'node:child_process'
+grab {generateKeyPairSync} from 'node:crypto'
+grab {pair} from './portable'
+grab {withProject, refs, bindings} from './fixture'
+grab {plan} from '../dist/engine/plan'
+grab {digest} from '../dist/engine/source'
+grab {prime, reproduce, build, cacheDir} from '../dist/engine/builder'
+grab {decode, encode, seal, key, authenticate, receive, runtime} from '../dist/engine/archive'
+grab {safeName, bundle, dependencies, materialize, validate} from '../dist/engine/payload'
+
+# A dev-only dependency cannot leak into the production install. The isolated
+# tests also assert that even the caller's environment and home are unavailable.
+test 'Build the full cafe twice and reject modified signed artifacts before unpack', ->
+  withProject ({root, run, commit}) ->
+    dir = join root, '..'
+    {signer, trusted, keys} = pair dir
+    out = join dir, 'goat.earvin'
+    target = join dir, 'destination'
+    fs.writeFileSync join(root, '.env'), 'HIDDEN=do-not-copy-me'
+    fs.mkdirSync join(root, '.wardell')
+    fs.writeFileSync join(root, '.wardell/current.json'), 'leftover-on-developer-machine'
+    # Add a real locked development dependency that is already cached by Earvin.
+    pkg = JSON.parse fs.readFileSync join(root, 'package.json')
+    lock = JSON.parse fs.readFileSync join(root, 'package-lock.json')
+    tool = require('../package-lock.json').packages['node_modules/playwright-core']
+    pkg.devDependencies = 'playwright-core': tool.version
+    lock.packages[''].devDependencies = pkg.devDependencies
+    lock.packages['node_modules/playwright-core'] = tool
+    fs.writeFileSync join(root, 'package.json'), JSON.stringify pkg
+    fs.writeFileSync join(root, 'package-lock.json'), JSON.stringify lock
+    fs.appendFileSync join(root, 'tests/cafe.spec.mamba'), '''
+
+      assert.equal process.env.SECRET, missing
+      assert.equal process.env.EARVIN_NPM_CACHE, missing
+      assert.equal process.env.HOME, '/tmp'
+      assert.equal require('node:fs').existsSync('.git'), no
+      assert.equal require('node:fs').existsSync('.env'), no
+      assert.equal require('node:fs').existsSync('/cache'), no
+      assert.ok require('node:fs').existsSync 'node_modules/playwright-core/package.json'
+    '''
+    commit()
+    expected = plan(root, refs).fingerprint
+    args = ['--expect', expected, '--bindings', bindings, '--sign-key', signer, '--out', out]
+    assert.match run(['build'].concat(args)), /Verified/
+    data = fs.readFileSync out
+    checksum = digest data
+    proof = receive out, trusted, expected, checksum
+    assert.equal proof.state, 'verified'
+    assert.equal proof.provenance.commit, plan(root, refs).details.source.head
+    assert.equal proof.provenance.builds, 2
+    assert.equal proof.provenance.target.arch, process.arch
+    flags = ['--public-key', trusted, '--archive', out, '--digest', checksum, '--expect', expected]
+    assert.deepEqual JSON.parse(run(['verify', '--json'].concat(flags))), proof
+    restored = join dir, 'restored'
+    assert.match run(['unpack', '--out', restored].concat(flags)), /Verified/
+    assert.equal fs.existsSync(join(restored, 'node_modules/playwright-core')), no
+    # Compare the independently unpacked runtime with the signed build.
+    model = execFileSync process.execPath,[join(__dirname,'../dist/engine/layout.js'),proof.provenance.candidate.origin],cwd:restored
+    assert.equal model.toString().trim(),proof.provenance.layout
+    assert.match proof.provenance.layout,/^[a-f0-9]{64}$/
+    assert.throws (-> receive out, trusted, expected, checksum, restored), /EEXIST/
+    {files, provenance} = authenticate data, keys.publicKey, expected, checksum
+    # Reconnecting a live worker still validates every file. The report-only
+    # hash is the sole difference between the two paths.
+    review = authenticate data, keys.publicKey, expected, checksum, no
+    assert.deepEqual review.provenance, provenance
+    assert.deepEqual review.files, files
+    assert.equal Object.hasOwn(review, 'contentDigest'), no
+    assert.equal proof.contentDigest, digest(data.subarray('Earvin/1\n'.length + 64))
+    assert.ok files.size > 1000
+    forEvery name in Array.from files.keys()
+      assert.doesNotMatch name, /(^\.git|\.env|\.map$|\.pem$|^tests\/|^earvin\.mamba|^app\/|^client\.mamba|^main\.mamba)/
+      assert.equal files.get(name).includes('do-not-copy-me'), no
+      assert.equal files.get(name).includes('leftover-on-developer-machine'), no
+    assert.deepEqual seal(encode(files, provenance), keys.privateKey), data
+    assert.throws (-> authenticate data, generateKeyPairSync('ed25519').publicKey, expected, checksum), /signature/
+    assert.throws (-> receive out, trusted, '0'.repeat(64), checksum, target), /different plan/
+    data[data.length - 5] ^= 1
+    fs.writeFileSync out, data
+    assert.throws (-> receive out, trusted, expected, checksum, target), /SHA-256/
+    assert.throws (-> receive out, trusted, expected, digest(data), target), /signature/
+    # Re-sign damaged contents so a good signature cannot bypass validation.
+    bad = (change, pattern) ->
+      copy = make Map files
+      meta = structuredClone provenance
+      change copy, meta
+      damaged = seal encode(copy, meta), keys.privateKey
+      assert.throws (-> authenticate damaged, keys.publicKey, expected, digest(damaged), no), pattern
+      fs.writeFileSync out, damaged
+      assert.throws (-> receive out, trusted, expected, digest(damaged), target), pattern
+      assert.equal fs.existsSync(target), no
+    folder = '.wardell/' + JSON.parse(files.get('.wardell/current.json'))
+    forEvery part in ['main.js', 'public/client.css', 'public/client.js', 'manifest.json']
+      bad ((copy) -> copy.delete "#{folder}/#{part}"), /nonempty/
+    bad ((copy, meta) -> meta.target.arch = 'wrong'), /Incompatible/
+    bad ((copy) -> copy.set '.wardell/current.json', Buffer.from('"../bad"')), /pointer/
+    bad ((copy) -> copy.set "#{folder}/manifest.json", Buffer.from('{}')), /matching/
+    bad ((copy) -> copy.set '../escape', Buffer.from('bad')), /Unsafe/
+    assert.equal fs.existsSync(join(dir, 'escape')), no
+    # Exercise content rules separately from the signature.
+    mismatch = (changes, pattern) ->
+      copy = make Map files
+      changes copy
+      assert.throws (-> validate copy, provenance), pattern
+    mismatch ((copy) -> copy.set 'package-lock.json', Buffer.from('{}')), /metadata/
+    mismatch ((copy) -> copy.set 'node_modules/pg/package.json', Buffer.from('{}')), /version/
+    mismatch ((copy) -> copy.set 'node_modules/express/package.json', Buffer.from('{}')), /lockfile/
+    mismatch ((copy) -> copy.set 'node_modules/playwright-core/package.json', Buffer.from('{}')), /development/
+    mismatch ((copy) -> copy.delete 'node_modules/express/package.json'), /nonempty/
+    mismatch ((copy) -> copy.set 'node_modules/pg/debug.map', data), /dependency metadata/
+    mismatch ((copy) -> copy.set 'node_modules/.package-lock.json', data), /dependency metadata/
+    mismatch ((copy) -> copy.set 'tests/local.mamba', data), /Unexpected release/
+    mismatch ((copy) -> copy.set 'app.mamba', Buffer.from('-----BEGIN PRIVATE KEY-----')), /private material/
+
+# Even a trusted signer may hand us an index that describes different bytes.
+test 'Reject malformed, duplicate, out-of-order, oversized and truncated index entries', ->
+  expected = 'b'.repeat 64
+  provenance = plan: expected, target: runtime()
+  attemptRead = (index, pattern) ->
+    header = JSON.stringify {index, provenance}
+    assert.throws (-> decode gzipSync(Buffer.from(header + '\n')), expected), pattern
+  assert.throws (-> decode gzipSync(Buffer.from('no newline')), expected), /index header/
+  attemptRead {}, /release index/
+  attemptRead [['x', 0], ['x', 0]], /ordering/
+  attemptRead [['z', 0], ['a', 0]], /ordering/
+  attemptRead [['a', -1]], /size/
+  attemptRead [['a', 33554433]], /size/
+  attemptRead [['a', '2']], /size/
+  attemptRead [['a', 1]], /byte count/
+
+# Keep diagnostic metadata private to each caller, and treat gzip's size
+# field only as an allocation hint even at its maximum unsigned value.
+test 'runtime metadata is isolated and a corrupt gzip size is refused', ->
+  target = runtime()
+  target.libc = 'different'
+  assert.notEqual runtime().libc, target.libc
+  compressed = gzipSync Buffer.from 'invalid header'
+  compressed.writeUInt32LE 4294967295, compressed.length - 4
+  assert.throws (-> decode compressed, 'invalid'), /length check/
+
+# No traversal, Windows separators, hidden credentials or archive-supplied links.
+test 'Reject unsafe paths and discard a partial restore without touching existing files', ->
+  forEvery name in ['/etc', '..', 'a/../b', 'a//b', 'a\\b', '.env.local', '.git/config', 'x.key', 'x/.npmrc', 'x/.bin/mamba', 'x\0y']
+    assert.throws (-> safeName name), /Unsafe/
+  withProject ({root}) ->
+    target = join root, 'incomplete'
+    files = make Map [['ok', Buffer.from('file')], ['../outside', Buffer.from('bad')]]
+    assert.throws (-> materialize target, files), /Unsafe/
+    assert.equal fs.existsSync(target), no
+    assert.equal fs.existsSync(join(root, 'outside')), no
+    fs.mkdirSync join(root, 'node_modules')
+    fs.symlinkSync '../app.mamba', join(root, 'node_modules/link')
+    assert.throws (-> dependencies root, make Map()), /dependency link/
+    fs.mkdirSync join(root, '.wardell')
+    pointer = join root, '.wardell/current.json'
+    fs.writeFileSync pointer, ''
+    fs.truncateSync pointer, 33554433
+    assert.throws (-> bundle root, make Map()), /Oversized/
+    fs.unlinkSync pointer
+    fs.symlinkSync '../app.mamba', pointer
+    assert.throws (-> bundle root, make Map()), /without links/
+
+# Extra output from a factory must never get accepted as a signed layout.
+test 'Refuse ambiguous model output inside the offline build', ->
+  withProject ({root,commit}) ->
+    dir = join root,'..'
+    {signer} = pair dir
+    out = join dir,'noisy.earvin'
+    fs.appendFileSync join(root,'app.mamba'),"\npresent 'extra output'\n"
+    commit()
+    assert.throws (-> build root,refs,plan(root,refs).fingerprint,signer,out),/one model fingerprint/
+    assert.equal fs.existsSync(out),no
+
+# These failures occur before launching a builder or creating any output.
+test 'Require explicit trust, artifact pins and a regular bounded archive', ->
+  withProject ({root, run}) ->
+    assert.match run(['build'], 1), /Required option/
+    assert.match run(['verify'], 1), /Required option/
+    assert.match run(['unpack', '--dir', root], 1), /Unknown/
+    wrong = join root, '../wrong.pem'
+    curve = generateKeyPairSync 'ec', namedCurve: 'P-256'
+    fs.writeFileSync wrong, curve.publicKey.export({type: 'spki', format: 'pem'})
+    assert.throws (-> key wrong, no), /Ed25519/
+    assert.throws (-> key root, yes), /Ed25519/
+    {signer} = pair join(root, '..')
+    assert.throws (-> key signer, no), /Ed25519/
+    fs.chmodSync signer, 420
+    assert.throws (-> key signer, yes), /Ed25519/
+    assert.throws (-> build root, refs, plan(root, refs).fingerprint, join(root, 'package.json'), wrong), /outside the checkout/
+    assert.throws (-> receive root), /regular archive/
+    fs.truncateSync wrong, 67108865
+    assert.throws (-> receive wrong), /regular archive/
+
+# A genuine failed application test cannot become a signed artifact. Diagnostics
+# name the failed stage without relaying untrusted script output to the terminal.
+test 'Stop on test failure, stale plans, absent cached input or divergent builds', ->
+  assert.equal cacheDir({EARVIN_NPM_CACHE: 'dedicated', npm_config_cache: 'shared'}), 'dedicated'
+  assert.equal cacheDir({npm_config_cache: 'selected'}), 'selected'
+  assert.match cacheDir({}), /\.npm$/
+  counter = 0
+  different = ->
+    counter += 1
+    Buffer.from [counter]
+  assert.throws (-> reproduce different), /Builds differ/
+  withProject ({root, commit}) ->
+    out = join root, '../failed.earvin'
+    {signer} = pair join(root, '..')
+    lock = JSON.parse fs.readFileSync join(root, 'package-lock.json')
+    assert.throws (-> prime join(root, '../isolated-cache'), lock, join(root, 'empty-cache')), /Incomplete npm cache/
+    expected = plan(root, refs).fingerprint
+    fs.appendFileSync join(root, 'tests/cafe.spec.mamba'), "\npanic make Error 'not-for-build-logs'\n"
+    commit()
+    assert.throws (-> build root, refs, expected, signer, out), /Plan changed/
+    attempt
+      build root, refs, plan(root, refs).fingerprint, signer, out
+      assert.fail 'A failed application test was accepted'
+    onFail issue
+      assert.match issue.message, /Isolated test failed/
+      assert.doesNotMatch issue.message, /not-for-build-logs/
+    assert.equal fs.existsSync(out), no

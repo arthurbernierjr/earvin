@@ -1,0 +1,216 @@
+# Each run samples the full inventory under one SQLite writer transaction.
+# Recent healthy observations can qualify the inventory for a quick check.
+# An open incident requires a full walk so a working homepage alone cannot
+# clear a failure on a secondary page.
+# A healthy quick scan can publish one timestamp in monitor.pulse. History
+# uses it only with the matching SQLite baseline. Each latest row tracks
+# repeated failures separately from the event list.
+# Preserve the positions in signals when extending it because history uses
+# those positions to decode both sides of a saved transition.
+#
+# An opt-in owner journal. Only the monitor command writes. A normal
+# status check never advances an incident or waits on this database.
+grab fs from 'node:fs'
+grab {join} from 'node:path'
+grab {randomUUID} from 'node:crypto'
+grab {DatabaseSync} from 'node:sqlite'
+
+# Stable bit positions keep storage independent of application payloads.
+# Unchecked routes after a database outage are not a second failure.
+signals = [
+  ['dns','failed','DNS proof failed']
+  ['certificate','unverified','TLS unverified']
+  ['certificate','due','Renewal due']
+  ['application','unverified','App unverified']
+  ['application','unstable','Release unstable']
+  ['config','mismatch','Configuration mismatch']
+  ['routes','failed','Route check failed']
+  # Append guided signals without renumbering the signed edge journal.
+  ['server','unavailable','SSH report unavailable']
+  ['server','invalid','Invalid server report']
+  ['worker','down','PM2 down']
+  ['app','down','App down']
+  ['app','assets','Missing assets']
+  ['files','down','Static files down']
+  ['nginx','down','NGINX down']
+  ['local','down','Local route down']
+  ['zone','unverified','DNS unverified']
+  ['publicRoute','failed','Public HTTPS failed']
+]
+encode = (row) ->
+  bits = 0
+  forEvery [key,value],index in signals
+    bits += 2 ** index if row[key] is value
+  bits
+
+# Only fixed descriptions enter reports. A dashboard can never display
+# arbitrary database text, private paths, application errors or credentials.
+describe = (bits) ->
+  (entry[2] forEvery entry,index in signals when bits & (1 << index))
+
+# The edge directory has already passed domain ownership checks. Create
+# the journal privately even with a permissive shell umask. Reject links.
+connect = (dir, readOnly) ->
+  file = join dir,'monitor.sqlite'
+  info = fs.lstatSync file, throwIfNoEntry:no
+  if info
+    unless info.isFile() and info.nlink is 1 and info.uid is process.getuid() and (info.mode & 63) is 0
+      panic make Error 'Use a private monitor database owned by the edge account'
+  otherwise
+    panic make Error 'Run domain monitor before reading history' if readOnly
+    fs.closeSync fs.openSync file,'wx',384
+  make DatabaseSync file,{readOnly}
+
+# This lock covers the observations too. A second process cannot publish
+# an older result after a newer one. Closing rolls back an interrupted run.
+begin = (db) ->
+  db.exec """
+    PRAGMA trusted_schema=OFF;
+    PRAGMA synchronous=FULL;
+    BEGIN IMMEDIATE;
+    CREATE TABLE IF NOT EXISTS baseline (
+      slot INTEGER PRIMARY KEY CHECK(slot=1), token TEXT NOT NULL
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS latest (
+      host TEXT PRIMARY KEY, observed INTEGER NOT NULL, detailed INTEGER NOT NULL,
+      bits INTEGER NOT NULL, opened INTEGER, checks INTEGER NOT NULL, quick INTEGER NOT NULL
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS events (
+      id INTEGER PRIMARY KEY, host TEXT NOT NULL, observed INTEGER NOT NULL,
+      opened INTEGER NOT NULL, prior INTEGER NOT NULL, bits INTEGER NOT NULL, quick INTEGER NOT NULL
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS by_site ON events(host,id);
+  """
+
+# Record the first failure, a change of symptoms or the first confirmed
+# recovery. Identical failures only increment the consecutive check count.
+record = (db, save, row, old, now, quick) ->
+  bits = encode row
+  prior = old?.bits orElse 0
+  opened = old?.opened orElse now
+  checks = if bits then (old?.checks orElse 0) + 1 otherwise 0
+  fullAt = if quick then old.detailed otherwise now
+  since = if bits then opened otherwise nothing
+  save.run row.host,now,fullAt,bits,since,checks,Number(quick)
+  return nothing if bits is prior
+  db.prepare('INSERT INTO events(host,observed,opened,prior,bits,quick) VALUES (?,?,?,?,?,?)').run row.host,now,opened,prior,bits,Number(quick)
+  db.prepare('DELETE FROM events WHERE host=? AND id IN (SELECT id FROM events WHERE host=? ORDER BY id DESC LIMIT -1 OFFSET 64)').run row.host,row.host
+  transition {observed:now,opened,prior,bits,quick}
+
+# Each event carries both sides of a change even when the start of a
+# long incident has aged out of the last 64 transitions.
+stamp = (ms) -> make Date(ms).toISOString()
+scope = (quick) -> if quick then 'quick' otherwise 'full'
+transition = (event) ->
+  {observed,opened,prior,bits,quick} = event
+  kind = if not bits then 'recovered' otherwise if prior then 'changed' otherwise 'opened'
+  {kind,at:stamp(observed),since:stamp(opened),mode:scope(quick),before:describe(prior),issues:describe(bits)}
+
+# A missed timer or a clock correction makes an old result inconclusive.
+stale = (row, now) -> now < row.observed or now - row.observed >= 300000
+
+# A healthy quick scan changes only the observation time for the entire
+# inventory. Bind that time to a unique committed snapshot. Full checks,
+# removals and incidents replace the token in the same transaction as
+# their rows, even if two checks happened at the same clock tick.
+heartbeat = (dir, db) ->
+  path = join dir,'monitor.pulse'
+  file = fs.lstatSync path,throwIfNoEntry:no
+  return nothing unless file
+  unless file.isFile() and file.nlink is 1 and file.uid is process.getuid() and (file.mode & 63) is 0 and file.size <= 128
+    panic make Error 'Expected a private monitor heartbeat'
+  [token,time] = fs.readFileSync(path,'utf8').split ' '
+  if token is db.prepare('SELECT token FROM baseline').get()?.token and /^(0|[1-9][0-9]{0,14})$/.test(time)
+    return Number time
+  nothing
+
+# Hold the existing SQLite writer lock until the atomic replacement is
+# durable. Asynchronous flushes leave the event loop free to serve work.
+# Before rename an interruption leaves the last complete pulse in place.
+publish = (dir, token, now) ->
+  path = join dir,'monitor.pulse'
+  pending = path + '.next'
+  fs.rmSync pending,force:yes
+  waitForIt fs.promises.writeFile pending,"#{token} #{now}",{mode:384,flag:'wx',flush:yes}
+  fs.renameSync pending,path
+  folder = waitForIt fs.promises.open dir,'r'
+  attempt
+    waitForIt folder.sync()
+  regardless
+    waitForIt folder.close()
+
+# Use a full walk on first observation, after a gap, every 15 minutes,
+# and until every incident clears. This includes a failed secondary page
+# that a quick homepage sample alone could never prove healthy.
+monitor = (dir, sites, now, scan, allowQuick = yes) ->
+  db = connect dir,no
+  attempt
+    begin db
+    previous = make Map()
+    pulse = heartbeat dir,db
+    removed = no
+    hosts = make Set _.pluck(sites,'host')
+    forEvery row in db.prepare('SELECT * FROM latest').all()
+      if hosts.has row.host
+        previous.set row.host,row
+      otherwise
+        removed = yes
+        db.prepare('DELETE FROM events WHERE host=?').run row.host
+        db.prepare('DELETE FROM latest WHERE host=?').run row.host
+    eligible = (site) ->
+      last = previous.get site.host
+      Boolean last and not last.bits and not stale(last,now) and now - last.detailed < 900000
+    if pulse?
+      row.observed = pulse forEvery row in Array.from(previous.values()) when not row.bits and row.observed <= pulse
+    quick = allowQuick and not removed and sites.every eligible
+    report = waitForIt scan quick
+    changes = []
+    if quick and report.ok
+      token = db.prepare('SELECT token FROM baseline').get()?.token
+      if token
+        waitForIt publish dir,token,now
+        db.exec 'COMMIT'
+        return {ok:yes,healthy:report.healthy,total:sites.length,mode:report.mode,at:stamp(now),changes}
+    db.prepare('INSERT OR REPLACE INTO baseline VALUES(1,?)').run randomUUID()
+    # Retain each host's row and primary-key index entry between checks.
+    save = db.prepare """
+      INSERT INTO latest VALUES (?,?,?,?,?,?,?)
+      ON CONFLICT(host) DO UPDATE SET observed=excluded.observed,
+        detailed=excluded.detailed,bits=excluded.bits,opened=excluded.opened,
+        checks=excluded.checks,quick=excluded.quick
+    """
+    forEvery site in report.sites
+      event = record db,save,site,previous.get(site.host),now,quick
+      changes.push {host:site.host,event} if event
+    db.exec 'COMMIT'
+    {ok:report.ok,healthy:report.healthy,total:sites.length,mode:report.mode,at:stamp(now),changes}
+  regardless
+    db.close()
+
+# Read one consistent snapshot without an HTTP or DNS request. A missing
+# sample for a newly enrolled sibling never counts as a pass.
+history = (dir, inventory, now) ->
+  db = connect dir,yes
+  attempt
+    db.exec 'PRAGMA trusted_schema=OFF; BEGIN'
+    # Pin the SQLite snapshot before resolving its optional newer pulse.
+    db.prepare('SELECT host FROM latest LIMIT 1').get()
+    pulse = heartbeat dir,db
+    latest = db.prepare 'SELECT * FROM latest WHERE host=?'
+    recent = db.prepare 'SELECT * FROM events WHERE host=? ORDER BY id DESC LIMIT 64'
+    read = ({host}) ->
+      row = latest.get host
+      unless row
+        return {host,state:'unobserved',events:[]}
+      if pulse? and not row.bits and row.observed <= pulse
+        row.observed = pulse
+        row.quick = 1
+      state = if stale(row,now) then 'stale' otherwise if row.bits then 'open' otherwise 'clear'
+      {host,state,mode:scope(row.quick),at:stamp(row.observed),fullAt:stamp(row.detailed),since:if row.bits then stamp(row.opened) otherwise nothing,checks:row.checks,issues:describe(row.bits),events:recent.all(host).map(transition)}
+    sites = inventory.map read
+    healthy = sites.filter((site) -> site.state is 'clear').length
+    {ok:healthy is sites.length,healthy,sites,mode:'history',at:stamp(now)}
+  regardless
+    db.close()
+
+share {monitor,history}

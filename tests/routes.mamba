@@ -1,0 +1,26 @@
+# Exercise planning and receiver validation independently. A signed
+# contract must never carry arbitrary proxy syntax or private paths.
+# Mutate the cafe's declared pages first, then pass malformed route sets
+# directly to the receiver. Match the generated pattern against concrete
+# URLs to pin down single-segment parameters and literal dots in actions.
+grab {test} from 'node:test'
+grab assert from 'node:assert/strict'
+grab fs from 'node:fs'
+grab {join} from 'node:path'
+grab {readManifest} from '../dist/engine/manifest'
+grab {checkedRoutes, pattern} from '../dist/engine/routes'
+
+test 'guard literal paths at the manifest and proxy boundaries', ->
+  source = fs.readFileSync join(__dirname, '../spec/goat-cafe/earvin.mamba'), 'utf8'
+  forEvery mutation in ["'/'", '[action()]', "['/private']", "['/', '/_wardell/live']", "['/', '/node_modules/file']"]
+    assert.throws (-> readManifest source.replace("['/', '/orders', '/orders/new']", mutation)), /earvin.mamba/
+  contract = (paths) -> {pages: ['/'], guarded: [], endpoints: paths}
+  forEvery bad in [nothing, {}, contract(1), contract(['x'.repeat(2090)]), contract(['x'.repeat(161)]), contract([1]), contract(['/api/x','/api/x']), contract(("/api/v#{i}" forEvery i in [1..32]))]
+    assert.throws (-> checkedRoutes bad)
+  forEvery path in ['/api/..','/api/:id','/api/x;','/api/$host','/api/a?x', '/_earvin/root', '/_kofu/actions/wrong', '/api/x/%2f', '/api/x/.*']
+    assert.throws (-> checkedRoutes contract([path])), /Invalid/
+  testRoute = make RegExp pattern(contract(['/api/notes/:id','/_kofu/actions/notes.add']))
+  assert.ok testRoute.test '/api/notes/n_1'
+  assert.ok testRoute.test '/_kofu/actions/notes.add'
+  forEvery path in ['/api/notes/', '/_kofu/actions/notesXadd','/api/notes/a/b','/api/items']
+    assert.equal testRoute.test(path), no

@@ -1,0 +1,25 @@
+# worker.mamba loads this before the child's entry point. Installing it in
+# the supervisor would also change how the agent and receiver open sockets.
+# Port zero lets the kernel choose a free listener. Announce it only after
+# listening so the parent can probe the actual address.
+# A leased application can survive supervisor disconnect for reconciliation.
+# Unref the IPC channel so a completed setup or smoke task can exit normally.
+#
+# Preloaded only in the dedicated Node child. Wardell passes listen({host, port}).
+# Refuse a public or alternate bind before opening it. Deliver the actual port
+# through the parent IPC channel so application logs cannot select a target.
+grab {Server} from 'node:net'
+
+# Only the traffic coordinator sends this after committing its ownership
+# record. Unapproved workers and standalone candidate checks still exit.
+leased = no
+process.once 'message', (notice) -> leased = notice is 'earvin:leased'
+process.once 'disconnect', -> process.exit 1 unless leased
+process.channel.unref()
+listen = Server.prototype.listen
+Server.prototype.listen = (address) ->
+  unless address?.host is '127.0.0.1' and address.port is Number(process.env.PORT)
+    panic make Error 'Earvin allows only the assigned loopback listener'
+  announce = => process.send {listener: @address().port}
+  @once 'listening', announce
+  listen.call @, {host: '127.0.0.1', port: address.port}

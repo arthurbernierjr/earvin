@@ -1,0 +1,310 @@
+{
+  "cafe": {
+    "kind": "Terminal capture",
+    "text": "Recipe · Kofu + Wardell detected\nBuild and test · seed PostgreSQL once · check readiness · run smoke tests\nPersistent Kofu session key · browser origin from the manifest\ngoat-cafe → cafe.example.com · main\nGitHub OWNER/cafe · NGINX · private\nFirewall · leave existing settings unchanged\nPM2 · save automatically after the traffic switch\nWardell + Kofu · PM2 · Database local-postgres · first-install credentials generated"
+  },
+  "node": {
+    "kind": "Terminal capture",
+    "text": "Recipe · Plain Node.js\ncatalog → catalog.example.com · main\nGitHub OWNER/catalog · NGINX · private\nFirewall · leave existing settings unchanged\nPM2 · save automatically after the traffic switch\nNode 24 · PM2 · npm run start · health /healthz\nRuntime settings · 0 declared"
+  },
+  "sqlite": {
+    "kind": "Terminal capture",
+    "text": "Recipe · Wardell\nDatabase · sqlite · on this server\nnotes → notes.example.com · main\nGitHub OWNER/notes · NGINX · private\nFirewall · leave existing settings unchanged\nPM2 · save automatically after the traffic switch\nNode 24 · PM2 · npm run start · health /_wardell/ready\nRuntime settings · 0 declared"
+  },
+  "custom": {
+    "kind": "Terminal capture",
+    "text": "Recipe · Custom · showroom\nstore → store.example.com · main\nGitHub OWNER/store · NGINX · private\nFirewall · leave existing settings unchanged\nPM2 · save automatically after the traffic switch\nNode 24 · PM2 · npm run serve:prod · health /status\nRuntime settings · 0 declared\nBuild · npm run bundle"
+  },
+  "static": {
+    "kind": "Terminal capture",
+    "text": "Recipe · Static website\ncatalog-guide → guide.example.com · main\nGitHub OWNER/catalog-guide · NGINX · private\nFirewall · leave existing settings unchanged\nStatic site · publish dist\nBuild · npm run build"
+  },
+  "ufw": {
+    "kind": "Terminal capture",
+    "text": "Recipe · Plain Node.js\ncatalog → catalog.example.com · main\nGitHub OWNER/catalog · NGINX · https\nUFW · whole server · enable on a clean host for TCP 22, 80, 443 or check existing rules\nPM2 · save automatically after the traffic switch\nNode 24 · PM2 · npm run start · health /\nRuntime settings · 0 declared\nPublic HTTPS · allow inbound TCP 80 and 443 for NGINX and certificate validation.\nA record for each NGINX name · catalog.example.com\nEdit the active DNS zone. The registrar may use a different DNS provider.\nWildcard DNS covers subdomains. Add the root separately.\nOnly listed names get certificates."
+  },
+  "full": {
+    "kind": "Terminal capture",
+    "text": "Kofu + Wardell · explicit release policy\ngoat-cafe → goat.codedysseus.example · main\nGitHub OWNER/REPO · NGINX · private\nFirewall · leave existing settings unchanged\nPM2 · save automatically after the traffic switch\nWardell + Kofu · PM2 · Database local-postgres · first-install credentials generated"
+  },
+  "secrets": {
+    "kind": "Terminal capture",
+    "text": "git check-ignore -v secrets.mamba\n\n.gitignore:1:/secrets.mamba     secrets.mamba"
+  },
+  "recipes": {
+    "kind": "Terminal capture",
+    "text": "Earvin recipes · choose one in earvin.mamba\n\nkofu-wardell   Kofu + Wardell · build, server and readiness\nkofu           Kofu · build, origin and persistent session key\nwardell        Wardell · API and readiness\nmambascript    Plain MambaScript · project npm scripts\nnode           Plain Node.js · start script or JS entry\nstatic         Static website · publish files with NGINX\n\nCustom · choose your own recipe name and set base to node or static.\nPreview with earvin . --preview before you connect."
+  },
+  "history": {
+    "kind": "Terminal capture · example domain",
+    "text": "node.example.com · recent releases · UTC\nSTATE       BUILD    DATE AND TIME          ACTION     COMMIT\nLIVE        r1       2026-12-18 07:51:56    rollback   2842fdf7bae5\nPREVIOUS    r3       2026-12-18 07:51:50    deploy     2842fdf7bae5\nPAST        r1       2026-12-18 07:49:06    rollback   2842fdf7bae5\nPAST        r2       2026-12-18 07:49:01    deploy     2842fdf7bae5\nPAST        r1       2026-12-18 05:00:17    imported   2842fdf7bae5\nRestore the previous build with earvin rollback node.example.com"
+  },
+  "privacy": {
+    "kind": "Terminal capture",
+    "text": "DNS setup · keep addresses hidden in recordings\n  ❯ Keep IP hidden\n    Show A record value here\n    Cancel\n  ↑ ↓  Move     Enter  Select     Esc  Cancel"
+  },
+  "pending": {
+    "kind": "Terminal capture",
+    "text": "A    trial.example.invalid    →    saved server IPv4 (hidden)    ·    trial.example.invalid\nNo zone confirmed. Check registration, delegation and DNSSEC before editing records.\nA record missing. Save it in the active DNS zone.\nDNS needs attention. Recent edits can stay cached until the old TTL expires.\nCheck the record name and active nameservers. Retry when they match."
+  },
+  "choose": {
+    "kind": "Terminal capture · example domain",
+    "text": "Where should we start?\n    Connect Ubuntu or add a site\n    Review only\n    Quit\n  ❯ Use server for example.com\n  ↑ ↓  Move     Enter  Select     Esc  Cancel"
+  },
+  "rollback": {
+    "kind": "Terminal capture · example domain",
+    "text": "earvin rollback node.example.com\n\nnode.example.com · recent releases · UTC\nSTATE       BUILD    DATE AND TIME          ACTION     COMMIT\nLIVE        r3       2026-12-18 07:51:50    deploy     2842fdf7bae5\nPREVIOUS    r1       2026-12-18 07:49:06    rollback   2842fdf7bae5\nPAST        r2       2026-12-18 07:49:01    deploy     2842fdf7bae5\nPAST        r1       2026-12-18 05:00:17    imported   2842fdf7bae5\nRestore r1 with its original runtime settings. Database contents stay as they are.\nCheck schema compatibility and any credentials you have rotated.\nType the exact domain to roll back, or Enter to cancel"
+  },
+  "after": {
+    "kind": "Terminal capture · example domain",
+    "text": "node.example.com\nCommit 2842fdf7bae564d50e515c4fb8ee68cf1417e3d2\nPM2 online\nApp ready\nNGINX active\nLocal site responding\nA    node    →    saved server IPv4 (hidden)    ·    node.example.com\nDNS zone example.com · nameservers\n    ns-cloud-e1.googledomains.com\n    ns-cloud-e2.googledomains.com\n    ns-cloud-e3.googledomains.com\n    ns-cloud-e4.googledomains.com\nCompare these names with your DNS provider. No expected set was supplied.\nDNS ready\nPublic HTTPS node.example.com responding"
+  },
+  "deploy": {
+    "kind": "Terminal capture · example domain",
+    "text": "Type the exact domain to deploy, or Enter to cancel\n> Fetching GitHub commit · starting private PM2 slot\nTesting readiness before switching NGINX…\nnode.example.com\nCommit 2842fdf7bae564d50e515c4fb8ee68cf1417e3d2\nPM2 online\nApp ready\nNGINX active\nLocal site responding"
+  },
+  "spoon": {
+    "kind": "Terminal capture",
+    "text": "spoon-knife → spoon.earvin.test · main\nGitHub octocat/Spoon-Knife · NGINX · private\nFirewall · leave existing settings unchanged\nStatic site · publish web files at the repository root"
+  },
+  "plan": {
+    "kind": "Terminal capture",
+    "text": "npm run example\n\nLocal prerequisites passed. Run plan to verify Git and pin the source.\n\nPlanned · goat-cafe · node@24\nSource    main @ 187019499f04fd80eb037684ccd6fa335b3ac3ba\nTarget    cafe-01 · https://goat.codedysseus.example\nPolicy    blue-green · manual production approval\nSequence  build → test → verify → stage → probe → await approval → switch → drain\nLock      346d9a4cb914ef7be2d71141f521cfbe8e1abdf154871d98242f2aa6335cab5b\nDigest    3a0bd3d30e914af04bf1b4e77cdfe670d097fb67fdda53b26f1bceb5f5e62b0a\nLocal plan only. No remote checks or deployment performed."
+  },
+  "release": {
+    "kind": "Terminal capture",
+    "text": "npm run example:release\n\nVerified Goat Cafe in artifacts/release-7cCAJd/release\nArchive   artifacts/release-7cCAJd/received.earvin\nPublic    artifacts/release-7cCAJd/receiver.pem\nPlan      3a0bd3d30e914af04bf1b4e77cdfe670d097fb67fdda53b26f1bceb5f5e62b0a\nContent   92a93fa744f0abed1125b12652ad51b4ad52a67ed16c4a20bdd64fe48a59d2a7\nSHA-256   f64a53f021f9d7989443b286d69c4b2830148d54a7005668b35731249bfefb2e"
+  },
+  "requirements": {
+    "kind": "Terminal capture",
+    "text": "uname -m && getconf GNU_LIBC_VERSION && node -v && npm -v\n\nx86_64\nglibc 2.35\nv24.13.0\n11.6.2"
+  },
+  "verify": {
+    "kind": "Terminal capture",
+    "text": "earvin verify --archive received.earvin --expect \"$PLAN\" \\\n  --digest \"$SHA\" --public-key receiver.pem\n\nVerified · goat-cafe · 1612 files · 7269493 bytes\nSHA-256   f64a53f021f9d7989443b286d69c4b2830148d54a7005668b35731249bfefb2e"
+  },
+  "recovery": {
+    "kind": "Terminal capture",
+    "text": "npm run coverage\n\nPASS todos · cluster loss, restore, PostgreSQL restart, original sessions and new writes\nPASS goat-cafe · cluster loss, restore, PostgreSQL restart, original sessions and new writes\nℹ pass 132\nℹ fail 0\nℹ skipped 0"
+  },
+  "shared": {
+    "kind": "Terminal capture",
+    "text": "npm run acceptance:shared\n\nPASS independent HTTP-01 certificates, redirects, SNI and route lists on one IP\nPASS six consecutive certificate rotations with exact live fingerprints on both hosts\nPASS monitor tracks independent DNS, routing and database incidents through recovery\nPASS shared restart, independent rollbacks and Todo database outage preserved both applications"
+  },
+  "checks": {
+    "kind": "Terminal capture",
+    "text": "npm run acceptance:portable\n\nPASS static npm build, nested assets, rollback and redo through NGINX\nPASS PM2 saved update survived process-manager restart\nPASS node custom HTTP readiness, loopback binding and replacement secrets\nPASS entry custom HTTP readiness, loopback binding and replacement secrets\nPASS showroom custom HTTP readiness, loopback binding and replacement secrets\nPASS mambascript production startup and HTTP through NGINX\nPASS wardell production startup and HTTP through NGINX\nPASS kofu-wardell production startup and HTTP through NGINX\nPASS kofu production startup and HTTP through NGINX"
+  },
+  "tests": {
+    "kind": "Terminal capture",
+    "text": "npm run coverage\n\nℹ tests 132\nℹ pass 132\nℹ fail 0\nℹ skipped 0\nℹ all files             | 100.00 |   100.00 |  100.00 |"
+  },
+  "start": {
+    "kind": "Terminal capture",
+    "text": "Where should we start?\n  ❯ Connect Ubuntu or add a site\n    Review only\n    Quit\n  ↑ ↓  Move     Enter  Select     Esc  Cancel"
+  },
+  "login": {
+    "kind": "Terminal capture",
+    "text": "Server IP or user@IP · default user ubuntu\n  ›"
+  },
+  "key": {
+    "kind": "Terminal capture",
+    "text": "Server IP or user@IP · default user ubuntu\n  › ••••••••••••\n\n\n  Local SSH key path · stays on this computer\n  ›"
+  },
+  "menu": {
+    "kind": "Terminal capture",
+    "text": "What would you like to do?\n    check\n    update\n  ❯ history\n    rollback\n    monitor\n    watch\n    incidents\n    backup\n    backup-verify\n    restore\n    stage\n    releases\n    promote\n    discard\n    quit\n  ↑ ↓  Move     Enter  Select     Esc  Cancel"
+  },
+  "vm": {
+    "kind": "Command example",
+    "text": "cd \"$HOME/earvin-first\"\nsha256sum SHA256SUMS\nsha256sum -c SHA256SUMS\nsudo ss -lntp"
+  },
+  "permissions": {
+    "kind": "Command example",
+    "text": "sudo stat -c '%a %U %n' /etc/earvin/{agent,cafe}.env"
+  },
+  "bootstrap": {
+    "kind": "Command example",
+    "text": "\"${BOOT[@]}\" state-init --approve-init \"${PINS[@]}\"\n\"${BOOT[@]}\" state-seed --approve-seed \"${PINS[@]}\"\n\"${BOOT[@]}\" candidate --check \"${PINS[@]}\""
+  },
+  "tunnel": {
+    "kind": "Command example",
+    "text": "ssh -NT -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 \\\n    -L 127.0.0.1:39443:127.0.0.1:9443 \\\n    -L 127.0.0.1:39080:127.0.0.1:18080 \"$HOST\""
+  },
+  "stage": {
+    "kind": "Command example",
+    "text": "\"${REMOTE[@]}\" stage app.earvin \"$PLAN\" \"$SHA\" cafe-001\n\"${REMOTE[@]}\" trace cafe-001\njq '.provenance.candidate.origin' report.json"
+  },
+  "edge": {
+    "kind": "Command example",
+    "text": "\"${EDGE[@]}\" check \"$SITE\"\nsudo systemctl enable --now earvin-edge.service\nsudo systemctl is-active earvin-edge.service"
+  },
+  "return": {
+    "kind": "Command example",
+    "text": "\"${REMOTE[@]}\" releases\n\"${REMOTE[@]}\" rollback \"$SHA\""
+  },
+  "status": {
+    "kind": "Command example",
+    "text": "\"${REMOTE[@]}\" status\n\"${REMOTE[@]}\" report\n\"${REMOTE[@]}\" trace cafe-001"
+  },
+  "remote": {
+    "kind": "Command example",
+    "text": "earvin enroll \"$INVITATION\" \"$PROFILE\"\nearvin remote \"$PROFILE\" preflight"
+  },
+  "report": {
+    "kind": "Command example",
+    "text": "earvin remote \"$PROFILE\" report\nearvin remote \"$PROFILE\" trace cafe-042"
+  },
+  "watch": {
+    "kind": "Command example",
+    "text": "earvin domain monitor \"$EDGE\"\nearvin domain history \"$EDGE\""
+  },
+  "probe": {
+    "kind": "Command example",
+    "text": "earvin domain status \"$EDGE\" --quick\nearvin domain status \"$EDGE\""
+  },
+  "records": {
+    "kind": "Command example",
+    "text": "earvin domain records \"$EDGE\"\nearvin domain check \"$EDGE\""
+  },
+  "restore": {
+    "kind": "Command example",
+    "text": "earvin backup-verify --backup \"$BACKUP\" --checksum \"$BACKUP_SHA256\" \\\n    --public-key \"$PUBLIC\" --expect \"$DIGEST\" --digest \"$SHA256\" --key-file \"$KEY\""
+  },
+  "route": {
+    "kind": "Command example",
+    "text": "releases\nstatus\nrollback <full digest of the earlier archive>"
+  },
+  "clean": {
+    "kind": "Command example",
+    "text": "git commit -m 'Configure my cafe origin'\nexport EARVIN_NPM_CACHE=\"$(npm config get cache)\"\nnpm ci --ignore-scripts\ngit status --short"
+  },
+  "resume": {
+    "kind": "Command example",
+    "text": "earvin remote \"$PROFILE\" status\nearvin remote \"$PROFILE\" trace cafe-042"
+  },
+  "check": {
+    "kind": "Command example",
+    "text": "earvin candidate --archive \"$ARCHIVE\" --expect \"$PLAN\" \\\n    --digest \"$SHA256\" --public-key \"$PUBLIC\" --check"
+  },
+  "traffic": {
+    "kind": "Command example",
+    "text": "earvin traffic --public-key \"$PUBLIC\" --port 18080 \\\n    --store \"$HOME/.earvin/goat-cafe\" --bindings \"$VERSIONS\""
+  },
+  "reference": {
+    "kind": "Command example",
+    "text": "npm run setup:cafe\nnpm run acceptance"
+  },
+  "initdb": {
+    "kind": "Command example",
+    "text": "earvin state-init --archive \"$ARCHIVE\" --public-key \"$PUBLIC\" \\\n    --expect \"$PLAN\" --digest \"$SHA256\" --approve-init"
+  },
+  "local": {
+    "kind": "Command example",
+    "text": "dist/cli/earvin.js traffic --public-key \"$PUBLIC\" --port 18080"
+  },
+  "bench": {
+    "kind": "Command example",
+    "text": "npm run bench"
+  },
+  "precheck": {
+    "kind": "Command example",
+    "text": "npm run coverage\nnpm run test:install\nnpm run acceptance"
+  },
+  "names": {
+    "kind": "Command example",
+    "text": "earvin domain records \"$SITE\"\nearvin domain check \"$SITE\""
+  },
+  "renew": {
+    "kind": "Command example",
+    "text": "earvin domain renew \"$SITE\"\nearvin domain probe \"$SITE\""
+  },
+  "separate": {
+    "kind": "Command example",
+    "text": "npm run bench:todos\nnpm run bench:https\nnpm run bench"
+  },
+  "pair": {
+    "kind": "Command example",
+    "text": "npm run acceptance:todos\nnpm run acceptance:shared"
+  },
+  "compare": {
+    "kind": "Command example",
+    "text": "EARVIN_REFERENCE=\"$REFERENCE\" npm run bench:shared"
+  },
+  "suite": {
+    "kind": "Command example",
+    "text": "npm run coverage\nnpm run test:install\nnpm run acceptance:all"
+  },
+  "drill": {
+    "kind": "Command example",
+    "text": "npm run acceptance:recovery\nnpm run bench:recovery"
+  },
+  "measure": {
+    "kind": "Command example",
+    "text": "npm run bench:todos\nnpm run bench:https\nnpm run bench:shared"
+  },
+  "intro": {
+    "kind": "Command example",
+    "text": "earvin . --preview\nearvin ."
+  },
+  "confirm": {
+    "kind": "Command example",
+    "text": "\"${REMOTE[@]}\" approve \"$SHA\" cafe-001\n\"${REMOTE[@]}\" report"
+  },
+  "nodecheck": {
+    "kind": "Command example",
+    "text": "earvin . --preview\nearvin check catalog.example.com"
+  },
+  "monitorMenu": {
+    "kind": "Terminal capture",
+    "text": "What would you like to do?\n    check\n    update\n    history\n    rollback\n  ❯ monitor\n    watch\n    incidents\n    backup\n    backup-verify\n    restore\n    stage\n    releases\n    promote\n    discard\n    quit\n  ↑ ↓  Move     Enter  Select     Esc  Cancel"
+  },
+  "node-monitor": {
+    "kind": "Terminal capture · example domain",
+    "text": "node.example.com\nCommit 2842fdf7bae564d50e515c4fb8ee68cf1417e3d2\nPM2 online\nApp ready\nNGINX active\nLocal site responding\nA    node    →    saved server IPv4 (hidden)    ·    node.example.com\nDNS zone example.com · nameservers\n    ns-cloud-e1.googledomains.com\n    ns-cloud-e2.googledomains.com\n    ns-cloud-e3.googledomains.com\n    ns-cloud-e4.googledomains.com\nCompare these names with your DNS provider. No expected set was supplied.\nDNS ready\nPublic HTTPS node.example.com responding\n2026-12-18T12:06:26.819Z  CLEAR · sample saved\nView history · earvin incidents node.example.com"
+  },
+  "node-drill": {
+    "kind": "Terminal capture · example domain",
+    "text": "LOCAL DRILL · simulated SSH interruption\nnode.example.com · incident history · UTC\nLast sample · 2026-12-18T12:07:11.039Z\nNo open incident at the last check.\n2026-12-18T12:07:11.039Z  RECOVERED SSH report unavailable\n2026-12-18T12:07:10.736Z  OPENED    SSH report unavailable"
+  },
+  "static-monitor": {
+    "kind": "Terminal capture · example domain",
+    "text": "static.example.com\nCommit 091cce53ecefc7eff266d6cb570918822a34e7a7\nStatic files ready\nNGINX active\nLocal site responding\nA    static    →    saved server IPv4 (hidden)    ·    static.example.com\nDNS zone example.com · nameservers\n    ns-cloud-e1.googledomains.com\n    ns-cloud-e2.googledomains.com\n    ns-cloud-e3.googledomains.com\n    ns-cloud-e4.googledomains.com\nCompare these names with your DNS provider. No expected set was supplied.\nDNS ready\nPublic HTTPS static.example.com responding\n2026-12-18T12:06:25.504Z  CLEAR · sample saved\nView history · earvin incidents static.example.com"
+  },
+  "node-incidents": {
+    "kind": "Terminal capture · example domain",
+    "text": "node.example.com · incident history · UTC\nLast sample · 2026-12-18T12:06:26.819Z\nNo open incident at the last check.\nNo incident transitions recorded."
+  },
+  "keypair": {
+    "kind": "Command example",
+    "text": "ssh-keygen -t ed25519 -f ~/.ssh/earvin -C \"earvin-workstation\"\nssh-add ~/.ssh/earvin\ncat ~/.ssh/earvin.pub"
+  },
+  "loginvm": {
+    "kind": "Command example",
+    "text": "ssh -i ~/.ssh/earvin ubuntu@192.0.2.42\nsudo -n true\nexit"
+  },
+  "zone": {
+    "kind": "Command example",
+    "text": "dig +short NS example.com\ndig +short A example.com\ndig +short A shop.example.com\ndig +short AAAA shop.example.com"
+  },
+  "privategit": {
+    "kind": "Command example",
+    "text": "earvin . --preview\nearvin .\n# Private repository only\n# GitHub → Settings → Deploy keys → Add deploy key\n# Paste the VM public key. Leave write access off.\n# Return to Earvin and type ready."
+  },
+  "backupMenu": {
+    "kind": "Terminal capture",
+    "text": "What would you like to do?\n    check\n    update\n    history\n    rollback\n    monitor\n    watch\n    incidents\n  ❯ backup\n    backup-verify\n    restore\n    stage\n    releases\n    promote\n    discard\n    quit\n  ↑ ↓  Move     Enter  Select     Esc  Cancel"
+  },
+  "kofu-wardell-verify": {
+    "kind": "Terminal capture · example domain",
+    "text": "kofu-wardell.example.com · encrypted recovery points\n21bc26d09de0 · database postgres · verified\n2026-12-18T14:19:13.141Z · SHA256 c627d1ad2528"
+  },
+  "restoreMenu": {
+    "kind": "Terminal capture · example domain",
+    "text": "kofu-wardell.example.com · encrypted recovery points\n21bc26d09de0 · database postgres · verified\n2026-12-18T14:19:13.141Z · SHA256 c627d1ad2528\nRecovery includes private credentials. Only use a trusted backup.\n\nRestore to a new location\n  ❯ Cancel\n    Local folder\n    Fresh Ubuntu\n  ↑ ↓  Move     Enter  Select     Esc  Cancel"
+  },
+  "stageMenu": {
+    "kind": "Terminal capture",
+    "text": "What would you like to do?\n    check\n    update\n    history\n    rollback\n    monitor\n    watch\n    incidents\n    backup\n    backup-verify\n    restore\n  ❯ stage\n    releases\n    promote\n    discard\n    quit\n  ↑ ↓  Move     Enter  Select     Esc  Cancel"
+  }
+}

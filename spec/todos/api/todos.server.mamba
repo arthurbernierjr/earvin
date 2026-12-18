@@ -1,0 +1,98 @@
+# Kofu binds these five exports to the action URLs in earvin.mamba. The
+# route loader can call listTodos directly with context. The browser's Todo
+# and TodoList models send only the task data needed for each operation.
+#
+# main.mamba supplies the verified viewerId and the repository. Ignore any
+# owner in the payload. Invalid data gets a 400 before a write. A missing,
+# inaccessible or stale target produces the same 409 so a caller can reload
+# without learning whether another viewer owns the task.
+
+grab {serverFn, problem} from '@codecomeup/kofu/server'
+grab {validTitle, cleanTitle, titleLimit} from '../shared/todos'
+
+struct NewTodo
+  title :: String
+
+struct Target
+  id :: String
+  revision :: Int
+
+struct Rename
+  id :: String
+  revision :: Int
+  title :: String
+
+struct Completion
+  id :: String
+  revision :: Int
+  done :: Boolean
+
+# Structs aid the editor. Requests still need runtime checks.
+# Function · readTitle
+# Structs aid the editor. Requests still need runtime checks.
+# In the body    cleanTitle input.title
+# Example    readTitle input
+readTitle = (input) :: String ->
+  unless validTitle input?.title
+    panic problem 400, "Enter a task between 1 and #{titleLimit} characters."
+  cleanTitle input.title
+
+# Function · checkTarget
+# Validate the requested Todo identifier and revision before accepting an edit.
+# Condition    unless _.isString(item?.id) and item.id.length is 36
+# Example    checkTarget input
+checkTarget = (item) ->
+  unless _.isString(item?.id) and item.id.length is 36
+    panic problem 400, 'Invalid task.'
+  unless Number.isSafeInteger(item.revision) and item.revision > 0
+    panic problem 400, 'Invalid revision.'
+
+# Function · requireChange
+# Translate a failed repository edit or delete into a reload prompt.
+# Condition    unless result
+# Example    requireChange waitForIt ctx.todos.change ctx.viewerId, input, fields
+requireChange = (result) ->
+  unless result
+    panic problem 409, 'This task changed. Reload the list before trying again.'
+  result
+
+# Callback · serverFn
+# In todos server, the callback evaluates ctx.todos.list ctx.viewerId.
+# Example    listTodos = serverFn (input, ctx) -> …
+listTodos = serverFn (input, ctx) ->
+  ctx.todos.list ctx.viewerId
+
+# Callback · serverFn
+# In todos server, the callback evaluates ctx.todos.add ctx.viewerId, readTitle input.
+# Example    addTodo = serverFn (input :: NewTodo, ctx) -> …
+addTodo = serverFn (input :: NewTodo, ctx) ->
+  ctx.todos.add ctx.viewerId, readTitle input
+
+# Callback · serverFn
+# Validate the task identity and revision before saving a normalized title for the current viewer.
+# In the body    requireChange waitForIt ctx.todos.change ctx.viewerId, input, fields
+# Example    renameTodo = serverFn (input :: Rename, ctx) -> …
+renameTodo = serverFn (input :: Rename, ctx) ->
+  checkTarget input
+  fields = {title: readTitle input}
+  requireChange waitForIt ctx.todos.change ctx.viewerId, input, fields
+
+# Callback · serverFn
+# Require a boolean completion flag and a matching task revision before changing the stored status.
+# In the body    requireChange waitForIt ctx.todos.change ctx.viewerId, input, {done: input.done}
+# Example    setDone = serverFn (input :: Completion, ctx) -> …
+setDone = serverFn (input :: Completion, ctx) ->
+  checkTarget input
+  unless _.isBoolean input.done
+    panic problem 400, 'Choose a completion state.'
+  requireChange waitForIt ctx.todos.change ctx.viewerId, input, {done: input.done}
+
+# Callback · serverFn
+# Remove only the targeted revision and report a conflict if the task changed in the meantime.
+# In the body    requireChange waitForIt ctx.todos.remove ctx.viewerId, input
+# Example    removeTodo = serverFn (input :: Target, ctx) -> …
+removeTodo = serverFn (input :: Target, ctx) ->
+  checkTarget input
+  requireChange waitForIt ctx.todos.remove ctx.viewerId, input
+
+share {listTodos, addTodo, renameTodo, setDone, removeTodo}

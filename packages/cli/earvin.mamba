@@ -1,0 +1,278 @@
+# Entry point for both the operator's terminal and the installed service units.
+# Start at main to see which commands use positional arguments and which pass
+# through options. The latter checks required flags, including the two distinct
+# approvals for writing application state, before calling an engine function.
+# Keep the reviewed plan fingerprint (--expect) separate from the digest of
+# the signed file (--digest). Verification and recovery need both identities.
+# The outer handler translates thrown errors into a process exit code and
+# either a terminal message or the JSON diagnostics expected by callers.
+grab fs from 'node:fs'
+grab {join, resolve} from 'node:path'
+grab {readManifest} from '../engine/manifest'
+grab {inspect, plan, readJson} from '../engine/plan'
+grab {readInput} from '../engine/source'
+
+help = '''
+Earvin · guided Ubuntu deployment and signed releases
+Any cloud provider. One Ubuntu x64 VM. Let Earvin cook.
+Share a server across projects and save setup time and hosting costs.
+
+  1  Choose your domain and find the registrar's nameservers.
+  2  Create a local SSH key pair. Keep the private key here.
+  3  Attach the public .pub key when you create the Ubuntu VM.
+  4  Point A records at its IPv4 in the active DNS zone. Use @ for
+     the root, shop for one site or * for unmatched names. Allow for caching.
+  5  Private GitHub repo? Set access to 'deploy-key' in earvin.mamba.
+     Add the VM's read-only public key to that repository when prompted.
+  6  Run earvin . from the project folder. No Earvin agent required.
+
+  earvin recipes             List maintained recipes and custom options
+  earvin PATH [--preview]    Deploy Kofu + Wardell or a custom Node or static site
+  Choose stage in the project menu to prepare a private version.
+  earvin releases DOMAIN     Review production versions, notes and candidate
+  earvin promote DOMAIN      Recheck the candidate and switch traffic
+  earvin discard DOMAIN      Withdraw the private candidate
+  earvin history DOMAIN      Show recent deployments and the available rollback
+  earvin rollback DOMAIN     Review and restore the previous build
+  earvin check DOMAIN        Check the app or static files, NGINX and web access
+  earvin monitor DOMAIN      Save one health check on this workstation
+  earvin monitor DOMAIN --watch   Repeat until Ctrl+C, waiting 60s between checks
+  earvin incidents DOMAIN    Read this workstation's incident timeline offline
+
+  earvin backup DOMAIN       Save and verify an encrypted recovery point
+  earvin backup-verify DOMAIN   Check a saved copy offline
+  earvin restore DOMAIN      Restore files, an external database or a fresh VM
+
+  earvin invite AUTH_DIR HTTPS_ORIGIN INVITATION
+  earvin revoke AUTH_DIR
+  earvin enroll INVITATION PROFILE
+  earvin remote PROFILE preflight|status|report|releases|reconcile|discard|resume
+  earvin remote PROFILE trace REQUEST_ID
+  earvin remote PROFILE stage ARCHIVE PLAN_SHA256 ARCHIVE_SHA256 REQUEST_ID
+  earvin remote PROFILE approve ARCHIVE_SHA256 REQUEST_ID
+  earvin remote PROFILE rollback ARCHIVE_SHA256
+  earvin remote PROFILE confirm TOKEN
+  earvin domain init DIR HTTPS_ORIGIN LOOPBACK_PORT IP [IP ...]
+  earvin domain init-many DIR SITES.json
+  earvin domain status DIR [HOSTNAME] [--quick] [--html]
+  earvin domain monitor DIR
+  earvin domain history DIR [HOSTNAME] [--html]
+  earvin domain records|check|renew|probe DIR [HOSTNAME]
+  earvin init   [--server NAME] [--origin HTTPS_ORIGIN] [--branch main]
+  earvin doctor --bindings versions.json
+  earvin plan   --bindings versions.json [--expect SHA256]
+  earvin build  --bindings versions.json --expect PLAN --sign-key PRIVATE --out FILE
+  earvin verify --archive FILE --expect PLAN --digest SHA256 --public-key PUBLIC
+  earvin unpack --archive FILE --expect PLAN --digest SHA256 --public-key PUBLIC --out NEW_DIR
+  earvin state-init --archive FILE --expect PLAN --digest SHA256 --public-key PUBLIC --approve-init
+  earvin state-seed --archive FILE --expect PLAN --digest SHA256 --public-key PUBLIC --approve-seed
+  earvin backup --archive FILE --public-key PUBLIC --expect PLAN --digest SHA256 --key-file KEY --out NEW_BACKUP
+  earvin backup-verify --backup FILE --checksum BACKUP_SHA256 --public-key PUBLIC --expect PLAN --digest SHA256 --key-file KEY
+  earvin restore --backup FILE --checksum BACKUP_SHA256 --public-key PUBLIC --expect PLAN --digest SHA256 --key-file KEY --target NEW_DATABASE --out NEW_ARCHIVE
+  earvin candidate --archive FILE --expect PLAN --digest SHA256 --public-key PUBLIC [--check]
+  earvin traffic --public-key PUBLIC --port PORT [--store DIR] [--bindings FILE]
+    Console: approve SHA256 [REQUEST_ID], releases, rollback SHA256, resume, confirm TOKEN, discard, status, report, trace REQUEST_ID, reconcile, stop
+
+Initialize an empty dedicated database once. Run the application seed separately with the same archive.
+All three commands read POSTGRES_URI, SECRET and KOFU_SESSION_KEY at runtime.
+Use --check to stop after probes, or Ctrl+C to end a foreground session.
+
+Select the application with --dir PATH. Add --json for machine output.
+Bindings are positive version numbers, never credential values.
+Plan reads the clean, committed production branch. No server is contacted.
+'''
+
+# Parse flag names explicitly so misspellings cannot silently change the target.
+options = (command, args) ->
+  result = Object.create null
+  allowed = ['--json']
+  recovery = command in ['backup','backup-verify','restore']
+  allowed.push '--dir' unless recovery or command in ['verify', 'unpack', 'candidate', 'state-init', 'state-seed', 'traffic']
+  if recovery
+    allowed.push '--public-key','--expect','--digest','--key-file'
+    if command is 'backup'
+      allowed.push '--archive','--out'
+    otherwise
+      allowed.push '--backup','--checksum'
+      allowed.push '--target','--out' if command is 'restore'
+  otherwise if command is 'traffic'
+    allowed.push '--port', '--public-key', '--store', '--bindings'
+  otherwise if command is 'init'
+    allowed.push '--server', '--origin', '--branch'
+  otherwise if command in ['verify', 'unpack', 'candidate', 'state-init', 'state-seed']
+    allowed.push '--archive', '--expect', '--public-key', '--digest'
+    allowed.push '--out' if command is 'unpack'
+    allowed.push '--approve-init' if command is 'state-init'
+    allowed.push '--approve-seed' if command is 'state-seed'
+    allowed.push '--check' if command is 'candidate'
+  otherwise
+    allowed.push '--bindings'
+    allowed.push '--expect' if command in ['plan', 'build']
+    allowed.push '--sign-key', '--out' if command is 'build'
+  while args.length
+    flag = args.shift()
+    unless flag in allowed and not Object.hasOwn(result, flag)
+      panic make Error 'Unknown or duplicate option. Run earvin --help'
+    if flag in ['--json', '--check', '--approve-init', '--approve-seed']
+      result[flag] = yes
+    otherwise
+      value = args.shift()
+      if not value or value.startsWith '--'
+        panic make Error "Expected a value after #{flag}"
+      result[flag] = value
+  if recovery or command in ['build', 'verify', 'unpack', 'candidate', 'state-init', 'state-seed', 'traffic']
+    forEvery flag in allowed when flag not in ['--json', '--dir', '--check', '--store']
+      continue if command is 'traffic' and flag is '--bindings'
+      panic make Error "Required option #{flag}" unless result[flag]
+  result
+
+# Build the manifest from trusted text. Every substitution must be a simple word or URL.
+initialize = (root, flags) ->
+  pkg = readJson readInput(root, 'package.json'), 'package.json'
+  unless pkg.dependencies?['@codecomeup/kofu'] and pkg.dependencies['@codecomeup/wardell']
+    panic make Error 'Add Kofu and Wardell dependencies before initializing this preset'
+  values =
+    NAME: pkg.name
+    SERVER: flags['--server'] orElse 'app-01'
+    ORIGIN: flags['--origin'] orElse "https://#{pkg.name}.example"
+    BRANCH: flags['--branch'] orElse 'main'
+  template = fs.readFileSync join(__dirname, '../../packages/cli/template.txt'), 'utf8'
+  forEvery [key, value] in Object.entries values
+    unless typeof value is 'string' and /^[A-Za-z0-9.:_\/-]+$/.test value
+      panic make Error "Invalid #{key} for the Wardell preset"
+    template = template.replace "%#{key}%", value
+  readManifest template
+  attempt
+    fs.writeFileSync join(root, 'earvin.mamba'), template, flag: 'wx'
+  onFail issue
+    panic make Error 'earvin.mamba already exists or cannot be written. No overwrite attempted'
+  created: 'earvin.mamba', name: pkg.name
+
+# Keep binding values out of both diagnostics and help output.
+inventory = (file) ->
+  return {} unless file
+  attempt
+    unless fs.lstatSync(file).isFile() and fs.statSync(file).size <= 65536
+      panic make Error 'Invalid binding inventory'
+    readJson fs.readFileSync(file), 'bindings'
+  onFail issue
+    panic make Error 'Use --bindings with a regular JSON file of version numbers'
+
+# Report the target, approval boundary and future operations without exposing secrets.
+describe = (report) ->
+  {details, fingerprint} = report
+  {configuration, source, operations} = details
+  target = configuration.production
+  present "Planned · #{configuration.name} · #{configuration.runtime}"
+  present "Source    #{target.branch} @ #{source.head}"
+  present "Target    #{target.server} · #{target.origin}"
+  present "Policy    #{configuration.rollout.strategy} · manual production approval"
+  present "Sequence  #{operations.join ' → '}"
+  present "Lock      #{details.lockfile}"
+  present "Digest    #{fingerprint}"
+  present 'Local plan only. No remote checks or deployment performed.'
+
+# Keep the CLI alive for exactly one foreground candidate. Both termination
+# signals cancel startup or drain the worker and remove its temporary files.
+candidate = (flags, command) ->
+  {startCandidate, prepareStore} = require '../engine/candidate'
+  release =
+    archive: flags['--archive']
+    publicKey: flags['--public-key']
+    fingerprint: flags['--expect']
+    digest: flags['--digest']
+  unless command is 'candidate'
+    mode = if command is 'state-init' then 'initialize' otherwise 'seed'
+    setup = waitForIt prepareStore release, process.env, mode, release.digest
+    present if flags['--json'] then JSON.stringify(setup) otherwise "Store #{setup.state} · #{setup.schema}"
+    return
+  controller = make AbortController()
+  cancel = -> controller.abort()
+  process.on 'SIGINT', cancel
+  process.on 'SIGTERM', cancel
+  attempt
+    handle = waitForIt startCandidate release, process.env, signal: controller.signal
+    result = handle.status()
+    if flags['--check']
+      waitForIt handle.stop()
+      present if flags['--json'] then JSON.stringify({state: 'checked', digest: result.digest, passes: result.passes}) otherwise 'Private checks passed. Candidate stopped.'
+      return
+    present if flags['--json'] then JSON.stringify(result) otherwise "Private candidate ready · #{result.origin} · Ctrl+C to stop"
+    waitForIt handle.closed
+    panic make Error 'Private candidate exited unexpectedly' unless controller.signal.aborted
+  regardless
+    process.off 'SIGINT', cancel
+    process.off 'SIGTERM', cancel
+
+# Keep diagnostics scriptable. Each failure returns a nonzero status.
+main = (args) ->
+  command = args.shift()
+  if not command or command in ['help', '--help', '-h']
+    present help
+    return
+  if command is 'recipes'
+    present require('./recipes').catalog
+    return
+  if command in ['check','history','rollback','monitor','incidents','releases','promote','discard'] or (command in ['backup','backup-verify','restore'] and args.length and not args[0].startsWith('-')) or command.includes('/') or command is '.'
+    return require('./guide').terminal command, args
+  if command is 'domain'
+    html = args[0] in ['status','history'] and '--html' in args
+    args.splice(args.indexOf('--html'),1) if html
+    response = waitForIt require('../engine/domain').operate args
+    process.exitCode = Number(response.ok is no)
+    present if html then require('../engine/dashboard').render(response) otherwise JSON.stringify(response)
+    return
+  if command in ['invite', 'revoke', 'enroll', 'remote', 'agent', 'receiver']
+    return require('./server').operate command, args
+  unless command in ['backup','backup-verify','restore','init', 'doctor', 'plan', 'build', 'verify', 'unpack', 'candidate', 'state-init', 'state-seed', 'traffic']
+    if fs.existsSync join(command, 'earvin.mamba')
+      return require('./guide').terminal command, args
+    panic make Error 'Supported commands are backup, backup-verify, restore, init, doctor, plan, build, verify, unpack, candidate, state-init, state-seed and traffic'
+  flags = options command, args
+  if command in ['backup','backup-verify','restore']
+    receipt = waitForIt require('../engine/backup').operate command,flags
+    present JSON.stringify receipt
+    return
+  if command is 'traffic'
+    config = store: flags['--store']
+    if flags['--bindings']
+      config.versions = -> inventory flags['--bindings']
+    return require('./traffic').runTraffic flags['--port'], flags['--public-key'], config
+  return candidate flags, command if command in ['candidate', 'state-init', 'state-seed']
+  root = resolve flags['--dir'] orElse '.'
+  if command in ['build', 'verify', 'unpack']
+    if command is 'build'
+      {build} = require '../engine/builder'
+      report = build root, inventory(flags['--bindings']), flags['--expect'], flags['--sign-key'], flags['--out']
+    otherwise
+      {receive} = require '../engine/archive'
+      report = receive flags['--archive'], flags['--public-key'], flags['--expect'], flags['--digest'], flags['--out']
+    unless flags['--json']
+      present "Verified · #{report.provenance.application} · #{report.files} files · #{report.bytes} bytes"
+      present "SHA-256   #{report.digest}"
+  otherwise if command is 'init'
+    report = initialize root, flags
+    present "Created earvin.mamba for #{report.name}" unless flags['--json']
+  otherwise
+    refs = inventory flags['--bindings']
+    if command is 'doctor'
+      {errors, versions} = inspect root, refs
+      report = ok: errors.length is 0, errors: errors, versions: versions
+      unless report.ok
+        process.exitCode = 1
+      unless flags['--json']
+        present "Fix · #{message}" forEvery message in errors
+        present 'Local prerequisites passed. Run plan to verify Git and pin the source.' if report.ok
+    otherwise
+      report = plan root, refs, flags['--expect']
+      describe report unless flags['--json']
+  present JSON.stringify(report, null, 2) if flags['--json']
+
+attempt
+  waitForIt main process.argv.slice(2)
+onFail issue
+  process.exitCode = 1
+  if '--json' in process.argv
+    present JSON.stringify ok: no, errors: [issue.message], candidate: issue.report
+  otherwise
+    console.error "Earvin · #{issue.message}"

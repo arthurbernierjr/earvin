@@ -1,0 +1,95 @@
+# The backup envelope starts with a version marker and nonce. The encrypted
+# region contains a one-line JSON header, the signed release and the database
+# dump in that order. The final authentication tag covers the ciphertext and
+# the cleartext marker supplied as additional authenticated data.
+# decrypt returns slices only after authentication. backup.mamba still checks
+# the release signature. publish links a flushed file into an unused pathname.
+#
+# Earvin backup v1. The recovery key lives outside both the database
+# and the release. Authenticate every byte before parsing any payload.
+grab fs from 'node:fs'
+grab {dirname,join} from 'node:path'
+grab {createCipheriv,createDecipheriv,randomBytes} from 'node:crypto'
+grab {digest} from './source'
+
+magic = Buffer.from 'EarvinBackup/1\n'
+dumpLimit = 134217728
+maxBytes = dumpLimit + 67108864 + 65536
+
+# Read through one descriptor, even when the path changes. A private
+# 32-byte key is raw random material, never a password or deployment PEM.
+read = (path, secret) ->
+  fd = fs.openSync path, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK
+  attempt
+    info = fs.fstatSync fd
+    unless info.isFile() and info.size <= maxBytes
+      panic make Error 'Invalid recovery file'
+    if secret and (info.size isnt 32 or info.uid isnt process.getuid() or (info.mode & 63) isnt 0 or info.nlink isnt 1)
+      panic make Error 'Invalid key'
+    bytes = Buffer.alloc info.size
+    count = fs.readSync fd,bytes
+    panic make Error 'Incomplete recovery file' unless count is info.size
+    bytes
+  regardless
+    fs.closeSync fd
+
+loadKey = (path) ->
+  attempt
+    read path,yes
+  onFail
+    panic make Error 'Supply a private, owner-only 32-byte backup key file'
+
+# A hard link publishes a complete file without replacing an existing
+# entry. A crash before publication can leave a private staging directory.
+publish = (path, bytes) ->
+  parent = dirname path
+  staging = fs.mkdtempSync join(parent,'.earvin-recovery-')
+  attempt
+    file = join staging,'payload'
+    fs.writeFileSync file,bytes,{flag:'wx',mode:384,flush:yes}
+    fs.linkSync file,path
+    fd = fs.openSync parent,'r'
+    attempt
+      fs.fsyncSync fd
+    regardless
+      fs.closeSync fd
+  regardless
+    fs.rmSync staging,{recursive:yes,force:yes}
+
+# Use a fresh 96-bit nonce for each snapshot. The encrypted first line
+# bounds the release slice and binds the source marker to this dump.
+encrypt = (key, archive, dump, marker) ->
+  nonce = randomBytes 12
+  cipher = createCipheriv 'aes-256-gcm',key,nonce,{authTagLength:16}
+  cipher.setAAD magic
+  header = Buffer.from JSON.stringify({length:archive.length,marker,created:make Date().toISOString()}) + '\n'
+  panic make Error 'Oversized recovery marker' if header.length > 65500
+  Buffer.concat [magic,nonce,cipher.update(header),cipher.update(archive),cipher.update(dump),cipher.final(),cipher.getAuthTag()]
+
+# The external checksum pins the owner's chosen recovery point. GCM
+# authenticates it even if a bad file arrives with a matching checksum.
+decrypt = (path, key, checksum, guided = no) ->
+  attempt
+    bytes = read path,no
+    unless digest(bytes) is checksum and bytes.subarray(0,magic.length).equals magic
+      panic make Error 'Unexpected file'
+    start = magic.length + 12
+    cipher = createDecipheriv 'aes-256-gcm',key,bytes.subarray(magic.length,start),{authTagLength:16}
+    cipher.setAAD magic
+    cipher.setAuthTag bytes.subarray(-16)
+    plain = cipher.update bytes.subarray(start,-16)
+    cipher.final()
+    end = plain.indexOf 10
+    unless 0 < end < 65500
+      panic make Error 'Invalid header'
+    {length,marker,created} = JSON.parse plain.subarray(0,end)
+    boundary = end + 1 + length
+    archive = plain.subarray end + 1,boundary
+    dump = plain.subarray boundary
+    unless Number.isSafeInteger(length) and length > 0 and dump.length <= dumpLimit and (if guided then marker.format is 'guided-v1' and dump.length is 0 otherwise dump.toString('ascii',0,5) is 'PGDMP')
+      panic make Error 'Invalid dump'
+    {archive,dump,marker,created}
+  onFail
+    panic make Error 'Backup authentication failed. Check the file, checksum and recovery key'
+
+share {loadKey,publish,encrypt,decrypt,dumpLimit}

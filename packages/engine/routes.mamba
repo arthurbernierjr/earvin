@@ -1,0 +1,41 @@
+# A path belongs to exactly one list. Pages include the root first, guarded
+# API paths must be literal, and endpoints can use a single-segment :id or
+# a supported Kofu transport path. Keep these rules in step with the probes.
+# pattern interpolates only checked segments into an anchored NGINX match.
+# It adds the two release-specific browser assets independently of the app's
+# declarations so older pages can still request their own script and style.
+#
+# Treat manifests, signed bytes and edge discovery as separate trust
+# boundaries. Only these literal segments and :id can enter the proxy.
+checkedRoutes = (routes) ->
+  unless routes and Object.keys(routes).length is 3 and JSON.stringify(routes).length <= 2048
+    panic make Error 'Expected a bounded route contract. Rebuild older releases with routes.'
+  paths = make Set()
+  forEvery key in ['pages','guarded','endpoints']
+    group = routes[key]
+    unless Array.isArray group
+      panic make Error 'Expected pages, guarded and endpoints lists'
+    forEvery path in group
+      unless typeof path is 'string' and path.length <= 160 and not paths.has(path)
+        panic make Error 'Use unique literal routes up to 160 characters'
+      paths.add path
+      page = path is '/' or /^\/(?!api(?:\/|$)|node_modules(?:\/|$))[a-zA-Z0-9-]+(?:\/[a-zA-Z0-9_-]+)*$/i.test path
+      api = /^\/api(?:\/[a-zA-Z0-9_-]+)+$/.test path
+      transport = /^\/_kofu\/(?:session|actions\/[a-zA-Z][\w-]*[.][a-zA-Z]\w*)$/.test path
+      endpoint = /^\/api\/[a-zA-Z0-9_-]+(?:\/(?:[a-zA-Z0-9_-]+|:id))*$/.test path
+      valid = if key is 'pages' then page otherwise if key is 'guarded' then api otherwise endpoint or transport
+      panic make Error 'Invalid application route' unless valid
+  unless routes.pages[0] is '/' and paths.size <= 32
+    panic make Error 'Begin pages with / and declare at most 32 routes'
+  routes
+
+# The only wildcard matches one identifier. Asset paths always require
+# the complete archive digest. No application supplies a regex or directive.
+pattern = (routes) ->
+  {pages, guarded, endpoints} = checkedRoutes routes
+  escape = (path) -> path.replaceAll('.', '[.]').replaceAll(':id', '[a-zA-Z0-9_-]+')
+  parts = pages.concat(guarded, endpoints).map escape
+  parts.push '/_earvin/[0-9a-f]{64}/client[.](?:js|css)'
+  '^(?:' + parts.join('|') + ')$'
+
+share {checkedRoutes, pattern}

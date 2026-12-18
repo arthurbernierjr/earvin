@@ -1,0 +1,98 @@
+# Shared launch details for ordinary GitHub projects. All script names,
+# paths and checks arrive from the literal manifest schema. Only the
+# unprivileged application account installs packages and runs builds.
+# A plain HTML checkout and a dependency-free Node entry need no npm step.
+build = (config) ->
+  compile = if config.build then "web npm run #{config.build}" otherwise ':'
+  """
+  (
+    cd "$dest"
+    if test -f package-lock.json || test -f npm-shrinkwrap.json; then
+      web npm ci --no-audit --no-fund </dev/null
+    elif test -f package.json; then
+      web npm install --no-package-lock --no-audit --no-fund </dev/null
+    fi
+    #{compile}
+  )
+  """
+
+# Take exactly one private envelope from SSH stdin under the deployment
+# lock. Do this before Git, npm or a user script can read the input stream.
+# Secrets never appear in the PM2 environment snapshot or command line.
+receive = '''
+  (umask 077; cat > incoming.env)
+  trap 'unlink incoming.env 2>/dev/null || true' EXIT
+  '''
+
+# Derive managed values on the server. Only copy the selected lines from
+# the protected file. SQLite lives outside every disposable build folder.
+settings = (config,layout) ->
+  lines = [':']
+  if config.uploads
+    lines.push "install -d -m700 -o #{layout.web} -g #{layout.web} #{layout.base}/uploads"
+    lines.push "echo UPLOAD_DIR=#{layout.base}/uploads >> incoming.env"
+  if config.database in ['external-postgres','mongodb']
+    lines.push "echo EARVIN_STORE=#{config.database} >> incoming.env"
+  if config.kofu
+    lines.push 'grep "^KOFU_SESSION_KEY=" production.env >> incoming.env'
+    lines.push 'echo "KOFU_ORIGIN=$origin" >> incoming.env'
+    lines.push 'echo WARDELL_KOFU=yes >> incoming.env' if config.wardell
+  if config.database is 'postgres'
+    lines.push 'grep "^POSTGRES_URI=" production.env >> incoming.env'
+  if config.database is 'sqlite'
+    lines.push "install -d -m700 -o #{layout.web} -g #{layout.web} #{layout.base}/data"
+    lines.push "echo SQLITE_FILE=#{layout.base}/data/app.sqlite >> incoming.env"
+  lines.join '\n'
+
+# Only the inactive slot receives replacement values. The PM2 daemon
+# launches Node with a path. Node itself opens the file at application
+# start, so a reboot uses the correct secrets for each saved process.
+launch = (config,layout) ->
+  {base,web,tools} = layout
+  command = if config.entry then "\"$dest/#{config.entry}\"" otherwise "#{tools}/lib/node_modules/npm/bin/npm-cli.js"
+  args = if config.entry then '' otherwise ' -- run ' + (config.start or 'start')
+  """
+  #{build(config)}
+  web pm2 delete "earvin-$port" >/dev/null 2>&1 || true
+  #{settings(config,layout)}
+  chown root:#{web} incoming.env
+  chmod 640 incoming.env
+  mv incoming.env "$port.env"
+  web env HOST=127.0.0.1 PORT="$port" NODE_ENV=production pm2 start #{command} --name "earvin-$port" --cwd "$dest" --interpreter #{tools}/bin/node --node-args="--env-file=#{base}/$port.env"#{args}
+  """
+
+# Require the selected port to be private. An app that ignored HOST must
+# stop before it can bypass NGINX. Leave the existing upstream unchanged.
+privatePort = '''
+  listener=$(ss -Hln4t "sport = :$port" | awk '{print $4}')
+  if test "$listener" != "127.0.0.1:$port" || test -n "$(ss -Hln6t "sport = :$port")"; then
+    web pm2 delete "earvin-$port" >/dev/null 2>&1 || true
+    exit 73
+  fi
+  '''
+
+# Stage a fresh public directory with just browser assets. Do the copy
+# as the application account, reject symbolic links, skip hidden paths
+# and dependency trees, and never serve the checkout itself.
+staticFiles = (config,layout,commit) ->
+  {base,web} = layout
+  step = if config.build then build(config) otherwise ':'
+  output = config.output or '.'
+  """
+  #{step}
+  public=$(mktemp -d #{base}/public.XXXXXXXX)
+  chown #{web}:#{web} "$public"
+  web bash --norc -euo pipefail -c '
+    cd "$1"
+    cd -- "$2"
+    case "$(pwd -P)/" in "$1"/*) ;; *) exit 74 ;; esac
+    test -f index.html && test ! -L index.html || exit 74
+    find . -mindepth 1 \\( -name ".*" -o -name node_modules -o -name secrets.mamba -o -name package.json -o -name package-lock.json -o -name tsconfig.json \\) -prune -o -type f -regextype posix-extended -iregex ".*[.](html?|css|m?js|png|avif|gif|svg|jpe?g|webp|ico|woff2?|ttf|otf|webmanifest|wasm|mp[34]|webm|ogg|pdf|xml|txt)" -print0 |
+      tar --null -T - -cf - | tar -xf - -C "$3"
+    test -s "$3/index.html"
+    chmod -R u=rwX,go=rX "$3"
+  ' earvin "$dest" "#{output}" "$public"
+  echo "$public #{commit}" > ready
+  """
+
+share {build,receive,launch,privatePort,staticFiles}

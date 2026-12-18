@@ -1,0 +1,14 @@
+# The seed looks up each category by its unique name and updates its
+# nonnegative display rank. The menu controller joins dishes to these
+# records by ID, then sorts by rank while preserving dish name order for
+# ties. The browser derives its category buttons from that ordered menu.
+grab {Model} from '@codecomeup/wardell'
+
+# Group menu entries by a named section with an explicit display order.
+blueprint Category inheritsFrom Model
+  @text 'name', unique: yes
+  @integer 'sortOrder', min: 0
+  @hasMany 'items'
+  @timestamps()
+
+share Category

@@ -1,0 +1,41 @@
+# Disposable coordinator. A hard stop leaves no opportunity for a Node
+# exit handler, IPC cleanup or the console's usual graceful shutdown.
+# interrupt.mamba supplies a JSON request in argv[2] naming the store,
+# releases and precise phase to interrupt. Reconcile any previous operation
+# and establish the baseline before arming the kill. A normal return means
+# the requested crash point was missed and must fail the parent test.
+grab {traffic} from '../dist/engine/traffic'
+grab {awaitChange} from '../dist/engine/nginx'
+grab {takeCoverage} from 'node:v8'
+
+run = ->
+  {port, store, initial, target, crashAt, action} = JSON.parse process.argv[2]
+  armed = no
+  progress = (phase) ->
+    if armed and phase is crashAt
+      takeCoverage() if process.env.NODE_V8_COVERAGE
+      process.kill process.pid, 'SIGKILL'
+  session = traffic port, initial.publicKey, process.env, undefined, {store, progress}
+  attempt
+    # A killed controller can leave two NGINX generations accepting at once.
+    # Re-observe until the recorded generation is unambiguous. Never plan
+    # another change while the previous operation is still unresolved.
+    snapshot = nothing
+    settled = ->
+      snapshot = waitForIt session.reconcile()
+      snapshot.state isnt 'reconciling'
+    waitForIt awaitChange settled, 4000
+    if snapshot.state is 'idle' and action isnt 'resume'
+      waitForIt session.stage initial
+      waitForIt session.promote initial.digest
+    armed = yes
+    if action is 'promote'
+      waitForIt session.stage target
+      waitForIt session.promote target.digest, target.requestId
+    otherwise
+      decision = waitForIt session.plan target?.digest
+      waitForIt session.confirm decision.approval
+    panic make Error 'Expected interruption was never reached'
+  regardless
+    waitForIt session.stop()
+run()

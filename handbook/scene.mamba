@@ -1,0 +1,121 @@
+# Draw one scene at a time in Remotion. Paths use a normalized length so
+# the same 6-second clock can carry a request over straight or curved links.
+React = require 'react'
+{Composition,registerRoot,useCurrentFrame} = require 'remotion'
+h = React.createElement
+gold = '#ffda78'
+mint = '#85e5ce'
+blue = '#a4b9ff'
+paper = '#fbf7ea'
+gray = '#babac4'
+icons =
+  cli: 'M3 5h26v22H3z M3 11h26 M8 15l4 4-4 4 M16 23h7'
+  web: 'M2 16a14 14 0 1 0 28 0a14 14 0 1 0 -28 0 M2 16h28 M5 8h22 M5 24h22 M16 2C7 9 7 23 16 30C25 23 25 9 16 2Z'
+  lock: 'M6 14h20v15H6z M10 14V9a6 6 0 0 1 12 0v5 M16 20v4'
+  data: 'M4 7c0-6 24-6 24 0s-24 6-24 0v18c0 6 24 6 24 0V7 M4 16c0 6 24 6 24 0'
+  box: 'M16 2L3 9v14l13 7 13-7V9z M3 9l13 7 13-7 M16 16v14 M10 5l13 7v6'
+  file: 'M6 2h13l7 7v21H6z M18 3v8h7 M11 17h10 M11 23h8'
+  app: 'M3 5h26v22H3z M3 11h26 M11 11v16 M16 16h8 M16 21h5'
+  split: 'M3 16h6q7 0 7-6t6-6h7 M23 1l6 3-6 5 M9 16q7 0 7 6t6 6h7 M23 23l6 5-6 3'
+  tick: 'M16 2l12 5v9q0 9-12 14Q4 25 4 16V7z M10 15l4 5 9-10'
+  clock: 'M2 16a14 14 0 1 0 28 0a14 14 0 1 0 -28 0 M16 7v10l7 3'
+  pulse: 'M1 17h7l5-12 6 22 5-14 3 4h4'
+  key: 'M12 20a9 9 0 1 1 4-4l13 0v7h-5v-3h-5v3h-5z M7 13h2'
+  undo: 'M2 12h16a10 9 0 0 1 0 18H9 M11 3l-9 9 9 9'
+  order: 'M6 2h20v28l-5-3-5 3-5-3-5 3z M11 10h10 M11 15h10 M11 20h6'
+  stop: 'M2 16a14 14 0 1 0 28 0a14 14 0 1 0 -28 0 M10 10l12 12 M22 10L10 22'
+  hub: 'M4 3h24v10H4z M4 19h24v10H4z M9 8h2 M9 24h2 M17 8h6 M17 24h6'
+text = (x,y,s,c,size = 26,weight = 500,mono = no,align = 'start') ->
+  font = if mono then 'Fira Mono,monospace' otherwise 'Fira Sans,sans-serif'
+  """<text x="#{x}" y="#{y}" font-family="#{font}" font-size="#{size}" font-weight="#{weight}" text-anchor="#{align}" fill="#{c}">#{s}</text>"""
+icon = (x,y,kind,c) ->
+  """<path d="#{icons[kind]}" transform="translate(#{x} #{y})" stroke="#{c}" stroke-width="2.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"""
+card = (x,y,kind,heading,detail,c) ->
+  """<g transform="translate(#{x} #{y})">
+  <rect x="-172" y="-68" width="344" height="136" rx="21" fill="#13161e" stroke="#{c}" stroke-opacity=".52" stroke-width="2"/>
+  <rect x="-171" y="-67" width="342" height="134" rx="20" fill="#{c}" opacity=".048"/>
+  <path d="M-149 -68h48" stroke="#{c}" stroke-width="5" stroke-linecap="round"/>
+  #{icon(-146,-39,kind,c)}#{text(-94,-12,heading,paper,31,600)}
+  #{text(-146,37,detail,c,24,500)}</g>"""
+# A round-edged connector and a moving segment show direction even when
+# the viewer pauses. Static chevrons stay visible in every poster.
+wire = (d,c,t) ->
+  offset = 80 - ((t % 1) * 1130)
+  """<path d="#{d}" fill="none" stroke="#{c}" stroke-opacity=".53" stroke-width="3" marker-end="url(#a#{c.slice(1)})"/>
+  <path d="#{d}" pathLength="1000" fill="none" stroke="#{c}" stroke-width="6" stroke-linecap="round" stroke-dasharray="75 1200" stroke-dashoffset="#{offset}"/>"""
+# Three layouts for networks, activation timelines and two parallel lanes.
+draw = (spec,t) ->
+  [tag,title,footer,layout,items] = spec
+  nodes = []
+  edges = []
+  connect = (d,c,delay) -> edges.push wire d,c,(t*2+1-delay)
+  place = (x,y,i,c) ->
+    [kind,heading,detail] = items[i]
+    nodes.push card x,y,kind,heading,detail,c
+  if layout is 'merge'
+    place 240,275,0,gold
+    place 240,493,1,blue
+    place 720,384,2,mint
+    place 1200,384,3,mint
+    connect 'M412 275C492 275 454 360 532 360',gold,0
+    connect 'M412 493C492 493 454 408 532 408',blue,0
+    connect 'M892 384H1010',mint,0.50
+  otherwise if layout is 'fork'
+    place 240,384,0,gold
+    place 720,384,1,gold
+    place 1200,275,2,mint
+    place 1200,493,3,blue
+    connect 'M412 384H530',gold,0
+    connect 'M892 360C958 360 943 275 1011 275',mint,0.49
+    connect 'M892 408C958 408 943 493 1011 493',blue,0.49
+  otherwise if layout is 'bridge'
+    place 240,384,0,gold
+    place 720,275,1,mint
+    place 720,493,2,blue
+    place 1200,384,3,gold
+    connect 'M412 358C484 358 470 275 532 275',mint,0
+    connect 'M412 410C484 410 470 493 532 493',blue,0
+    connect 'M892 275C965 275 953 358 1012 358',mint,0.5
+    connect 'M892 493C965 493 953 410 1012 410',blue,0.5
+  otherwise
+    forEvery x,i in [240,720,1200]
+      place x,275,i,gold
+      place x,493,(if layout is 'snake' then 5-i otherwise 3+i),mint
+    connect 'M412 275H532',gold,0
+    connect 'M892 275H1012',gold,0.22
+    if layout is 'snake'
+      connect 'M1200 343V409',gold,0.4
+      connect 'M1028 493H908',mint,0.55
+      connect 'M548 493H428',mint,0.78
+    otherwise
+      connect 'M412 493H532',mint,0.08
+      connect 'M892 493H1012',mint,0.30
+  edges.join('') + nodes.join('')
+plate = (spec,num,t) ->
+  [tag,title,footer] = spec
+  markers = [gold,mint,blue].map (c) ->
+    """<marker id="a#{c.slice(1)}" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10L2 5Z" fill="#{c}"/></marker>"""
+  """
+  <svg xmlns="http://www.w3.org/2000/svg" width="1440" height="720" viewBox="0 0 1440 720">
+    <defs>#{markers.join('')}
+    <pattern id="grid" width="26" height="26" patternUnits="userSpaceOnUse"><circle cx="3" cy="3" r="1.45" fill="#ecd29b" opacity=".13"/></pattern>
+    <radialGradient id="sun" cx=".08" cy="0" r=".9"><stop stop-color="#372b1c"/><stop offset=".8" stop-color="#111219"/></radialGradient></defs>
+    <rect width="1440" height="720" fill="url(#sun)"/><rect width="1440" y="171" height="431" fill="url(#grid)"/>
+    <path d="M64 41h40L89 56H49z M64 63h40L89 78H49z" fill="#{gold}"/>
+    #{text(127,68,'EARVIN   /   '+tag,gold,24,500,yes)}
+    #{text(1371,68,'FIG.  '+String(num+1).padStart(2,'0'),gray,23,500,yes,'end')}
+    #{text(64,144,title,paper,54,650)}
+    <path d="M64 173H1376M64 601H1376" stroke="#574932" stroke-width="2"/>
+    #{draw(spec,t)}
+    #{icon(67,641,'pulse',gold)}#{text(126,668,footer,paper,29)}
+  </svg>
+  """
+
+# One composition accepts a scene key. Reuse its framing in the still,
+# print and motion versions of the handbook.
+Scene = ({name}) ->
+  frame = useCurrentFrame()
+  svg = plate scenes[name],Object.keys(scenes).indexOf(name),frame/90
+  h 'div',{dangerouslySetInnerHTML:{__html:svg}}
+Root = -> h Composition,{id:'Earvin',component:Scene,width:1440,height:720,fps:15,durationInFrames:90,defaultProps:{name:'orders'}}
+registerRoot Root

@@ -1,0 +1,664 @@
+# Ubuntu recipe for a dedicated Git and PM2 host. The local guide supplies
+# validated literal fields, secrets via stdin and a reviewed Git object ID.
+# Separate the read-only Git account from the application. Run builds,
+# tests, seeds and both PM2 slots without sudo. Keep routing files and the
+# active release marker outside both accounts' writable directories.
+#
+# Each returned command is one SSH operation under Bash with pipefail.
+# An update boots the other slot and probes it before changing NGINX.
+# This simple preset does not participate in the signed receiver journal.
+
+# Only the public deploy key crosses back to the terminal. Pin GitHub's
+# published Ed25519 host key instead of trusting an unauthenticated scan.
+github = 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl'
+# Each hostname owns a separate directory, UNIX service account, private
+# Git identity, database, PM2 daemon and two replaceable application slots.
+# The machine shares Node, NGINX and Certbot. Existing RC.4 profiles keep
+# their original paths and listener. Service names never use raw DNS input.
+grab * as portable from './portable'
+grab {createHash} from 'node:crypto'
+
+markerFor = (host) -> createHash('sha256').update(host).digest('hex').slice 0,16
+
+layout = (marker) ->
+  if marker
+    base: '/opt/earvin-sites/' + marker
+    tools: '/opt/earvin-tools'
+    web: 'ew-' + marker
+    git: 'eg-' + marker
+    db: 'ew_' + marker
+    upstream: 'earvin_' + marker
+  otherwise
+    base: '/opt/earvin-web'
+    tools: '/opt/earvin-web'
+    web: 'earvin-web'
+    git: 'earvin-source'
+    db: 'earvin_web'
+    upstream: 'earvin_site'
+
+# UFW belongs to the whole server. Never clear existing rules or loosen
+# an administrator's active policy. Only an empty, dedicated Ubuntu host
+# can be enrolled. The second SSH connection cancels the recovery timer.
+firewall = (secure) ->
+  ports = if secure then '22 80 443' otherwise '22'
+  """
+  export LC_ALL=C
+  exec 8>/run/earvin-sites.lock
+  flock -w 60 8
+  grep -qx 'ID=ubuntu' /etc/os-release
+  if ! command -v ufw >/dev/null; then
+    apt-get update -qq >&2
+    DEBIAN_FRONTEND=noninteractive apt-get install -y ufw >&2
+  fi
+  if systemctl is-active --quiet earvin-ufw-recovery.timer; then exit 77; fi
+  if ufw status | grep -qx 'Status: active'; then
+    echo existing
+    exit 0
+  fi
+  ufw status | grep -qx 'Status: inactive' || exit 77
+  grep -qx 'IPV6=yes' /etc/default/ufw || exit 77
+  grep -qx 'DEFAULT_INPUT_POLICY="DROP"' /etc/default/ufw || exit 77
+  grep -qx 'DEFAULT_FORWARD_POLICY="DROP"' /etc/default/ufw || exit 77
+  grep -qx 'DEFAULT_OUTPUT_POLICY="ACCEPT"' /etc/default/ufw || exit 77
+  test "$(ufw show added | tail -1)" = '(None)' || exit 77
+  nft list tables | awk 'NF {exit 1}' || exit 77
+  for tool in iptables ip6tables; do
+    "$tool" -S | awk '$1 != "-P" || $3 != "ACCEPT" {exit 1} END {if (NR != 3) exit 1}' || exit 77
+  done
+  ss -Hltun | awk '$5 !~ /^127[.]|^\\[::1\\]/ {n=split($5,a,":"); if ($1!="tcp" || !index(" #{ports} "," " a[n] " ")) exit 1}' || exit 77
+  for port in #{ports}; do ufw allow "$port/tcp" >/dev/null; done
+  systemd-run --unit=earvin-ufw-recovery --on-active=3min /usr/sbin/ufw --force disable
+  systemctl is-active --quiet earvin-ufw-recovery.timer
+  ufw --force enable >/dev/null
+  echo armed
+  """
+
+# A fresh login proves SSH survived the switch. Never cancel a timer
+# owned by a different operation or change an already active firewall.
+confirmFirewall = (secure,armed) ->
+  ports = if secure then '80 443' otherwise ''
+  confirm = if armed then 'systemctl is-active --quiet earvin-ufw-recovery.timer && systemctl stop earvin-ufw-recovery.timer || exit 77' otherwise ':'
+  """
+  export LC_ALL=C
+  exec 8>/run/earvin-sites.lock
+  flock -w 60 8
+  rules=$(ufw status verbose | sed 's/ *#.*$//')
+  grep -qx 'Status: active' <<< "$rules" || exit 77
+  grep -q '^Default: deny (incoming)' <<< "$rules" || exit 77
+  for port in #{ports}; do
+    grep -Eq "^$port/tcp +ALLOW IN +Anywhere *$" <<< "$rules" || exit 77
+  done
+  systemctl is-enabled --quiet ufw || exit 77
+  #{confirm}
+  ufw status | grep -qx 'Status: active' || exit 77
+  """
+
+# A machine lock protects shared tool installation, name reservations and
+# port allocation. Existing registrations are immutable across retries.
+# Avoid claiming another web stack or signed receiver on an unmanaged VM.
+provision = (identity,local,publicRepo,marker,names,fresh) ->
+  {base,tools,web,git} = layout marker
+  key = if publicRepo then ':' otherwise """
+    install -d -o #{git} -g #{git} -m700 /var/lib/#{git}/.ssh
+    cd /var/lib/#{git}/.ssh
+    if ! test -f id_ed25519; then
+      runuser -u #{git} -- ssh-keygen -q -t ed25519 -C earvin -N '' -f id_ed25519
+    fi
+    echo '#{github}' | runuser -u #{git} -- tee known_hosts >/dev/null
+    """
+  database = if local then 'apt-get install -y postgresql' otherwise ':'
+  """
+  test "$(uname -m)" = x86_64
+  grep -qx 'ID=ubuntu' /etc/os-release
+  test ! -e /opt/earvin
+  umask 022
+  exec 8>/run/earvin-sites.lock
+  flock -w 60 8
+  #{if fresh then "test ! -e #{base} && test ! -L #{base} || exit 1" otherwise ':'}
+  if ! test -e /opt/earvin-sites; then
+    if test -e /etc/nginx; then
+      test -f /opt/earvin-web/nginx-prepared
+      grep -Eq '^[a-f0-9]{64}$' /opt/earvin-web/owner
+      test -x /opt/earvin-web/bin/pm2
+      test ! -e #{tools}
+      ln -s /opt/earvin-web #{tools}
+    else
+      test ! -e /etc/postgresql
+      test ! -e #{tools}
+    fi
+    install -d -m755 /opt/earvin-sites
+  fi
+  cd /opt/earvin-sites
+  for name in #{names.join(' ')}; do
+    for prior in */names; do
+      if test -f "$prior" && grep -Fxq "$name" "$prior"; then test "$prior" = "#{marker}/names"; fi
+    done
+    if test -f /etc/nginx/sites-enabled/earvin-web; then
+      if grep -Fq "server_name $name;" /etc/nginx/sites-enabled/earvin-web; then exit 1; fi
+    fi
+  done
+  if test -d #{base}; then
+    test "$(cat #{base}/owner)" = #{identity}
+  else
+    for account in #{web} #{git}; do
+      ! id "$account" >/dev/null 2>&1 || exit 1
+      test ! -e /var/lib/"$account"
+    done
+    install -d -m755 #{base}
+    echo #{identity} > #{base}/owner
+  fi
+  printf '%s\\n' #{names.join(' ')} > #{base}/names
+  if ! test -s #{base}/ports; then
+    slot=20000
+    while grep -qs "^$slot " */ports || ss -Hlnt | grep -E ":($slot|$((slot+1))|$((slot+2))) " >/dev/null; do
+      slot=$((slot+3))
+      test "$slot" -lt 30000
+    done
+    echo "$slot $((slot+1)) $((slot+2))" > #{base}/ports
+  fi
+  export DEBIAN_FRONTEND=noninteractive
+  export PATH=#{tools}/bin:/usr/sbin:/usr/bin:/sbin:/bin
+  if ! test -x #{tools}/bin/pm2; then
+    install -d -m755 #{tools}
+    cd #{tools}
+    tar --no-same-owner -xf -
+    ln -sfn ../lib/node_modules/npm/bin/npm-cli.js bin/npm
+    ln -sfn ../lib/node_modules/npm/bin/npx-cli.js bin/npx
+    node -v | grep -q '^v24[.]'
+    apt-get update -qq
+    systemctl mask --runtime nginx.service
+    apt-get install -y nginx curl git openssh-client ca-certificates certbot python3-certbot-nginx openssl
+    if test -L /etc/nginx/sites-enabled/default; then unlink /etc/nginx/sites-enabled/default; fi
+    systemctl unmask --runtime nginx.service
+    systemctl enable --now nginx
+    npm install -g --prefix #{tools} --ignore-scripts --no-audit --no-fund pm2@6
+  else
+    cat >/dev/null
+  fi
+  #{database}
+  for account in #{web} #{git}; do
+    id "$account" >/dev/null 2>&1 || useradd --system --create-home --home-dir /var/lib/"$account" --user-group --shell /usr/sbin/nologin "$account"
+    chmod 700 /var/lib/"$account"
+  done
+  #{key}
+  """
+
+publicKey = (marker) -> 'cat /var/lib/' + layout(marker).git + '/.ssh/id_ed25519.pub'
+
+# Use clean per-account environments, even when the operator logs in as
+# root. Child daemons must not inherit the deploy or NGINX locks.
+runtime = (marker) ->
+  {base,tools,web,git} = layout marker
+  ports = if marker then 'read -r first second edge < ports' otherwise 'first=18080 second=18081 edge=18082'
+  """
+  cd #{base}
+  #{ports}
+  export PATH=#{tools}/bin:/usr/sbin:/usr/bin:/sbin:/bin
+  web() { runuser -u #{web} -- env -i HOME=/var/lib/#{web} PATH="$PATH" "$@" 8>&- 9>&-; }
+  repo() { runuser -u #{git} -- env -i HOME=/var/lib/#{git} PATH="$PATH" GIT_SSH_COMMAND='ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -i /var/lib/#{git}/.ssh/id_ed25519' git "$@"; }
+  """
+
+# First install creates a dedicated peer-authenticated database, or reads a
+# validated production file. Never evaluate a dotenv value as a shell word.
+# A retry with an existing environment must keep the original credentials.
+bindings = (local, generated, marker, restoring) ->
+  {web,db} = layout marker
+  database = if local then """
+    systemctl enable --now postgresql
+    if #{if restoring then 'true' otherwise "! runuser -u #{web} -- psql -d #{db} -Atqc 'select 1' >/dev/null 2>&1"}; then
+      runuser -u postgres -- createuser #{web}
+      runuser -u postgres -- createdb --owner=#{web} #{db}
+    fi
+    """ otherwise ':'
+  keys = if generated then '''
+    printf 'SECRET=%s\nKOFU_SESSION_KEY=%s\n' "$(openssl rand -hex 48)" "$(openssl rand -hex 48)" > pending.env
+    ''' otherwise 'cat > pending.env'
+  uri = if local then "echo 'POSTGRES_URI=postgresql://#{web}@localhost/#{db}?host=%2Fvar%2Frun%2Fpostgresql&port=5432&sslmode=disable' >> pending.env" otherwise ':'
+  """
+  #{runtime(marker)}
+  #{database}
+  if ! test -e production.env; then
+    umask 077
+    #{keys}
+    #{uri}
+    chown root:#{web} pending.env
+    chmod 640 pending.env
+    mv pending.env production.env
+  fi
+  """
+
+# A guided host needs only files and the existing SSH transport. Keep the
+# original "slot commit" first line so status, older hosts and deploys agree.
+# The rest is a UTC activation log. Moving ready over active publishes the
+# route identity and its history together. A repeated SHA can have new
+# assets or credentials, so label builds separately from Git revisions.
+timeline = '''
+  events() {
+    if test -f active; then
+      if test "$(wc -l < active)" -eq 1; then
+        read -r prior code < active
+        printf '%s imported r1 %s %s\\n' "$(date -u -r active +%FT%TZ)" "$code" "$prior"
+      else
+        tail -n +2 active
+      fi
+    fi
+  }
+# A promotion stores its ticket digest in the activation row. A crash
+# after the atomic move can leave the ticket behind. Only the exact
+# ticket committed in the final row is safe to treat as consumed.
+  pending() {
+    test -s candidate || return 1
+    test "$(events | tail -1 | awk '{print $8}')" != "$(sha256sum candidate | cut -d' ' -f1)"
+  }
+  clear_committed() {
+    if test -s candidate && ! pending; then unlink candidate; fi
+  }
+  revision() { sha256sum active | cut -d' ' -f1; }
+  '''
+
+# A PM2 slot stops being a recovery target as soon as it is reused. Never
+# advertise a failed candidate as its predecessor. Static builds have
+# distinct directories and keep their fallback through failed updates.
+retire = 'if test -s active; then sha256sum active | cut -d" " -f1 > retired; fi'
+
+# Prepare the next activation before touching the route. On rollback the
+# previous build keeps its original release number, even after a redo.
+record = (action) ->
+  choose = if action is 'deploy' then '''ref=$(events | awk '$2!="rollback" {n++} END {print "r" n+1}')''' otherwise ':'
+  """
+  #{choose}
+  events >> ready
+  printf '%s #{action} %s %s %s\\n' "$(date -u +%FT%TZ)" "$ref" "$commit" "$port" >> ready
+  """
+
+# Only send a bounded, redacted list back to the workstation. Keep the
+# digest private to the CLI so approval is tied to exactly this snapshot.
+history = (identity,marker) ->
+  """
+  #{runtime(marker)}
+  test "$(cat owner)" = #{identity}
+  exec 9<deploy.lock
+  flock -sn 9
+  #{timeline}
+  revision
+  usable=yes
+  if test -f retired && grep -Fxq "$(revision)" retired; then usable=no; fi
+  events | tail -25 | tac | awk -v ok="$usable" '{print (NR==1?"live":NR==2 && ok=="yes"?"previous":"past"),$1,$2,$3,$4}'
+  """
+
+# Only a slot reserved to this site may enter NGINX configuration. Compare
+# the live include before a change so a previous interrupted switch cannot
+# accidentally replace a route the operator hasn't reviewed.
+routing = (marker,kind) ->
+  {base,web,upstream} = layout marker
+  if kind is 'static'
+    """
+    file=#{base}/files.conf
+    route() {
+      [[ "$1" == #{base}/public.???????? && "${1##*/}" =~ ^public[.][a-zA-Z0-9]{8}$ ]] || exit 80
+      echo "root $1;"
+    }
+    """
+  otherwise
+    """
+    file=/etc/nginx/conf.d/#{web}.conf
+    route() {
+      test "$1" = "$first" || test "$1" = "$second" || exit 80
+      echo "upstream #{upstream} { server 127.0.0.1:$1; }"
+    }
+    """
+
+# Generate a new NGINX response marker on every switch, including a redo
+# of the same commit. A response from a draining worker cannot prove that
+# the new config is serving. Suppress any upstream-supplied copy.
+switchRoute = (host,secure,marker,kind,path) ->
+  {web} = layout marker
+  url = if secure then "--resolve #{host}:443:127.0.0.1 https://#{host}#{path}" otherwise "http://127.0.0.1:$edge#{path}"
+  body = if kind is 'static' then 'probe.body' otherwise '/dev/null'
+  content = if kind is 'static' then 'cmp -s probe.body "$port/index.html"' otherwise ':'
+  """
+  site=/etc/nginx/sites-available/#{web}
+  link=/etc/nginx/sites-enabled/#{web}
+  test -f "$site" && test ! -L "$site" || exit 80
+  nonce=$(openssl rand -hex 16)
+  cp "$site" prior.site
+  if test -f "$file"; then cp "$file" previous.conf; fi
+  route "$port" > next.conf
+  sed -e '/X-Earvin-Build/d' -e "/location \\/ {/a\\    proxy_hide_header X-Earvin-Build; add_header X-Earvin-Build $nonce always;" prior.site > next.site
+  grep -Fq "X-Earvin-Build $nonce always;" next.site || exit 80
+  validate_route() {
+    for retry in {1..15}; do
+      if curl -fsS --max-time 4 -H 'Host: #{host}' -D probe.headers -o #{body} #{url} &&
+         tr -d '\\r' < probe.headers | grep -Fxiq "X-Earvin-Build: $nonce" && #{content}; then
+        return 0
+      fi
+      sleep 0.2
+    done
+    return 1
+  }
+  cat next.site > "$site"
+  cat next.conf > "$file"
+  if ! nginx -t || ! systemctl reload nginx || ! validate_route; then
+    cp prior.site "$site"
+    if test -f previous.conf; then cp previous.conf "$file"; else unlink "$file"; fi
+    if test "$created" = yes; then unlink "$link"; fi
+    nginx -t && systemctl reload nginx
+    exit 80
+  fi
+  mv ready active
+  if test -f probe.body; then unlink probe.body; fi
+  unlink probe.headers
+  """
+
+# Remove a retired worker from the saved list before changing its env
+# file. A second discard can finish the save after the first delete.
+checkAbsent = require('mambascript').cs2js('''
+  fs = require 'node:fs'
+  path = process.env.HOME + '/.pm2/dump.pm2'
+  fs.chmodSync path,384
+  fs.chmodSync path + '.bak',384 if fs.existsSync path + '.bak'
+  entries = JSON.parse fs.readFileSync(path,'utf8')
+  process.exit 1 if entries.some (app) -> app.name is 'earvin-' + process.argv[1]
+  ''').replaceAll "'", "'\\''"
+
+dropWorker = """
+  stop_slot() {
+    if web pm2 describe "earvin-$port" >/dev/null 2>&1; then
+      web pm2 delete "earvin-$port" >/dev/null || return 1
+    fi
+    web pm2 save --force >/dev/null || return 1
+    web node -e '#{checkAbsent}' "$port" || return 1
+  }
+  stop_slot || exit 83
+  """
+
+# Reuse the intact previous process or static directory. No package
+# installation, Git access, provisioning, database writes or key transfer.
+# Repeat the identity and eligibility checks under the exclusive site lock.
+decide = (host,target,token,action) ->
+  {marker,kind,secure,health,id} = target
+  {web} = layout marker
+  path = if kind is 'node' then health otherwise '/'
+  verify = if kind is 'static' then '''
+    test -d "$port" && test ! -L "$port" && test -s "$port/index.html" && test ! -L "$port/index.html" || exit 80
+    ''' otherwise """
+    test -S /var/lib/#{web}/.pm2/rpc.sock || exit 80
+    web pm2 pid "earvin-$port" | grep -Eq '^[1-9][0-9]*$' || exit 80
+    test "$(ss -Hln4t "sport = :$port" | awk '{print $4}')" = "127.0.0.1:$port" || exit 80
+    test -z "$(ss -Hln6t "sport = :$port")" || exit 80
+    curl -fsS --max-time 5 "http://127.0.0.1:$port#{path}" >/dev/null || exit 80
+    """
+  selection = if action is 'rollback' then """
+  test ! -e candidate || exit 81
+  test "$(revision)" = #{token} || exit 79
+  if test -f retired && grep -Fxq #{token} retired; then exit 79; fi
+  test "$(events | wc -l)" -ge 2 || exit 79
+  read -r current old < active
+  read -r stamp event ref commit port unused < <(events | tail -2 | head -1)
+  """ otherwise """
+  test -s candidate && test "$(sha256sum candidate | cut -d' ' -f1)" = #{token} || exit 79
+  read -r prior port commit version notes nonce < candidate
+  test "$prior" = "$(revision)" || exit 79
+  read -r current old < active
+  ref=r1
+  """
+  abandon = if kind is 'static' then ':' otherwise dropWorker
+  if action is 'discard'
+    finish = """
+    route "$current" | cmp -s - "$file" || exit 80
+    #{abandon}
+    unlink candidate
+    """
+  otherwise
+    note = if action is 'promote' then 'sed -i "$ s|$| $version $notes $ticket|" ready' otherwise ':'
+    save = if action is 'promote' then 'unlink candidate' otherwise ':'
+    event = if action is 'promote' then 'deploy' otherwise 'rollback'
+    finish = """
+    #{verify}
+    echo "$port $commit" > ready
+    #{record(event)}
+    #{note}
+    exec 8>/run/earvin-sites.lock
+    flock -w 120 8
+    route "$current" | cmp -s - "$file" || exit 80
+    created=no
+    #{switchRoute(host,secure,marker,kind,path)}
+    #{save}
+    """
+  """
+  #{runtime(marker)}
+  test "$(cat owner)" = #{id}
+  exec 9>deploy.lock
+  flock -n 9
+  #{timeline}
+  clear_committed
+  #{selection}
+  ticket=#{token}
+  test "$current" != "$port" || exit 80
+  [[ "$commit" =~ ^[0-9a-f]{40,64}$ && "$ref" =~ ^r[0-9]+$ ]] || exit 80
+  #{routing(marker,kind)}
+  route "$port" >/dev/null
+  #{finish}
+  """
+
+rollback = (host,target,token) -> decide host,target,token,'rollback'
+
+verifyDump = require('mambascript').cs2js('''
+    fs = require 'node:fs'
+    file = process.env.HOME + '/.pm2/dump.pm2'
+    fs.chmodSync file,384
+    fs.chmodSync file + '.bak',384 if fs.existsSync file + '.bak'
+    entries = JSON.parse fs.readFileSync file,'utf8'
+    saved = (app) -> app.name is 'earvin-' + process.argv[1] and fs.existsSync(app.pm_exec_path) and fs.existsSync(app.pm_cwd)
+    process.exit 1 unless entries.some saved
+    ''').replaceAll "'", "'\\''"
+
+# Hold the deployment lock from version reservation until the tested slot
+# has a durable ticket. An ordinary update cannot replace a pending build.
+stage = (target,version,notes) ->
+  save = if target.kind is 'static' then ':' otherwise """
+    web pm2 save || exit 83
+    read -r current old < active
+    web node -e '#{verifyDump}' "$port" || exit 83
+    web node -e '#{verifyDump}' "$current" || exit 83
+    """
+  """
+  read -r port commit < ready
+  #{save}
+  echo "$(revision) $port $commit #{version} #{notes} $(openssl rand -hex 16)" > candidate.new
+  mv candidate.new candidate
+  trap - EXIT
+  """
+
+# Compare the actual fetched commit with the local review before unpacking.
+# No app user receives the repository key. Only seed a new managed store.
+# Check for an interrupted switch before reusing a possibly live worker.
+release = (config, commit, identity, marker, kind, restoring = no, version) ->
+  {base,tools,web,git} = layout marker
+  {production, hosting} = config
+  repo = if hosting.access is 'public' then "https://github.com/#{hosting.repository}.git" otherwise "git@github.com:#{hosting.repository}.git"
+  checkout = if restoring then """
+  test ! -e active
+  test "$(repo -C "$gitdir" rev-parse HEAD)" = #{commit}
+  """ otherwise """
+  if ! test -d "$gitdir/.git"; then
+    repo clone --no-checkout --single-branch --branch #{production.branch} #{repo} "$gitdir"
+  fi
+  repo -C "$gitdir" fetch origin refs/heads/#{production.branch}
+  test "$(repo -C "$gitdir" rev-parse FETCH_HEAD)" = #{commit}
+  """
+  seed = if hosting.database is 'local-postgres' then """
+    if ! test -e #{base}/seeded; then
+      (cd "$dest" && web env NODE_ENV=production WARDELL_KOFU=yes KOFU_ORIGIN="$origin" PORT="$port" node --env-file=#{base}/production.env node_modules/.bin/wardell seed --app app.mamba)
+      touch #{base}/seeded
+    fi
+    """ otherwise ':'
+  start = if kind is 'node' then portable.launch(config,layout(marker)) otherwise if config.preset is 'static' then """
+  test -f "$dest/index.html"
+  web pm2 delete "earvin-$port" >/dev/null 2>&1 || true
+  web env PORT="$port" pm2 start #{base}/server.js --interpreter #{tools}/bin/node --name "earvin-$port" --cwd "$dest" 9>&-
+  """ otherwise """
+  (cd "$dest" && web npm ci --ignore-scripts --no-audit --no-fund && web npm run build && web npm test)
+  #{seed}
+  web pm2 delete "earvin-$port" >/dev/null 2>&1 || true
+  web env PORT="$port" NODE_ENV=production WARDELL_KOFU=yes KOFU_ORIGIN="$origin" pm2 start "$dest/node_modules/.bin/wardell" --interpreter #{tools}/bin/node --node-args="--env-file=#{base}/production.env" --name "earvin-$port" --cwd "$dest" -- start --app app.mamba 9>&-
+  """
+  smoke = if kind is 'node' then ':' otherwise if config.preset is 'static' then 'curl -fsS --max-time 3 "http://127.0.0.1:$port/" >/dev/null' otherwise '(cd "$dest" && web env EARVIN_CANDIDATE="http://127.0.0.1:$port" npm run smoke)'
+  health = config.health or '/_wardell/ready'
+  guard = if kind is 'node' then portable.privatePort otherwise ':'
+  load = if kind is 'node' then portable.receive otherwise ':'
+  cleanup = if version then """trap 'code=$?; if ! test -e candidate; then stop_slot || exit 83; fi; if test -f incoming.env; then unlink incoming.env; fi; exit "$code"' EXIT""" otherwise ':'
+  activate = if kind is 'static' then portable.staticFiles(config,layout(marker),commit) otherwise """
+  #{start.replace('web pm2 delete "earvin-$port" >/dev/null 2>&1 || true',retire + '\n' + dropWorker + '\n' + cleanup)}
+  for attempt in {1..45}; do
+    if curl -fsS --max-time 2 "http://127.0.0.1:$port#{health}" >/dev/null 2>&1; then break; fi
+    sleep 1
+  done
+  if ! curl -fsS --max-time 3 "http://127.0.0.1:$port#{health}" >/dev/null; then
+    web pm2 delete "earvin-$port" >/dev/null 2>&1 || true
+    exit 75
+  fi
+  #{smoke}
+  #{guard}
+  echo "$port #{commit}" > ready
+  """
+  """
+  #{runtime(marker)}
+  test "$(cat owner)" = #{identity}
+  exec 9>deploy.lock
+  flock -n 9
+  #{timeline}
+  clear_committed
+  test ! -e candidate || exit 81
+  #{if version then "test -s active && events | awk -v v=" + version + " '$6==v {found=1} END {exit found}' || exit 82" otherwise ':'}
+  if test -f active; then
+    #{routing(marker,kind)}
+    read -r current old < active
+    route "$current" | cmp -s - "$file" || exit 80
+  fi
+  #{load}
+  origin=#{production.origin}
+  gitdir=/var/lib/#{git}/project
+  #{checkout}
+  port=$first
+  if test -f active && grep -q "^$first " active; then port=$second; fi
+  dest=$(mktemp -d /var/lib/#{web}/build.XXXXXXXX)
+  chown #{web}:#{web} "$dest"
+  repo -C "$gitdir" ls-tree -r --name-only #{commit} > tracked
+  if grep -Eiq '(^|/)(secrets[.]mamba|[.]env([^/]*))$' tracked; then exit 76; fi
+  repo -C "$gitdir" archive #{commit} | web tar -xf - -C "$dest"
+  #{activate}
+  """
+
+# Serve the ACME challenge from disk. Issue once per host group before
+# switching the upstream. A default server explicitly rejects unknown SNI
+# and Host values, including names covered only by a wildcard DNS record.
+publish = (host, secure, email, marker, names, kind, health) ->
+  {base,tools,web,upstream} = layout marker
+  staticSite = kind is 'static'
+  handler = if staticSite then """
+    include #{base}/files.conf;
+    disable_symlinks on;
+    index index.html;
+    try_files $uri $uri/ =404;
+    """ otherwise """
+    proxy_hide_header X-Earvin-Route;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_pass http://#{upstream};
+    """
+  # Inspect only the service user's own dump. Compile the check locally
+  # so a plain Node application needs no MambaScript dependency.
+  persist = if staticSite then ':' otherwise """
+    web pm2 save || exit 78
+    web node -e '#{verifyDump}' "$port" || exit 78
+    printf '%s\\n' '[Unit]' 'Description=Earvin PM2 applications' 'After=network.target postgresql.service' '[Service]' 'User=#{web}' 'Type=forking' 'Environment=PATH=#{tools}/bin:/usr/bin:/bin' 'Environment=HOME=/var/lib/#{web}' 'PIDFile=/var/lib/#{web}/.pm2/pm2.pid' 'ExecStart=#{tools}/bin/pm2 resurrect' 'ExecStop=#{tools}/bin/pm2 kill' 'Restart=on-failure' '[Install]' 'WantedBy=multi-user.target' > /etc/systemd/system/pm2-#{web}.service
+    systemctl daemon-reload
+    systemctl enable nginx pm2-#{web}
+    """
+  list = names.join ' '
+  markerHeader = if marker then "add_header X-Earvin-Route #{marker} always;" otherwise ''
+  listen = if secure then '443 ssl' otherwise '127.0.0.1:PRIVATEPORT'
+  cert = if secure and marker then """
+    ssl_certificate /etc/letsencrypt/live/#{host}/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/#{host}/privkey.pem;
+    """ otherwise ''
+  http = if secure and marker then """
+    install -d /var/www/earvin-acme
+    cat > /etc/nginx/conf.d/earvin-default.conf <<'FALLBACK'
+  server { listen 80 default_server; server_name _; return 404; }
+  server { listen 443 ssl default_server; ssl_reject_handshake on; }
+  FALLBACK
+    cat > /etc/nginx/conf.d/#{web}-http.conf <<'HTTP'
+  server {
+    listen 80;
+    server_name #{list};
+    location ^~ /.well-known/acme-challenge/ { root /var/www/earvin-acme; }
+    location / { return 301 https://$host$request_uri; }
+  }
+  HTTP
+    nginx -t
+    systemctl reload nginx
+    if ! test -f /etc/letsencrypt/live/#{host}/fullchain.pem; then
+      certbot certonly --webroot -w /var/www/earvin-acme --non-interactive --agree-tos --email #{email} --cert-name #{host} -d #{names.join(' -d ')} --deploy-hook 'systemctl reload nginx' || exit 72
+    fi
+    systemctl enable --now certbot.timer
+    """ otherwise ':'
+  """
+  read -r port commit < ready
+  exec 8>/run/earvin-sites.lock
+  flock -w 120 8
+  #{http}
+  site=/etc/nginx/sites-available/#{web}
+  link=/etc/nginx/sites-enabled/#{web}
+  #{routing(marker,kind)}
+  #{timeline}
+  #{record('deploy')}
+  created=no
+  if ! test -e "$link"; then
+    cat > "$site" <<'SITE'
+  server {
+    listen #{listen};
+    server_name #{list};
+    #{cert}
+    location / {
+      #{markerHeader}
+      #{handler}
+    }
+  }
+  SITE
+    sed -i "s/PRIVATEPORT/$edge/" "$site"
+    ln -s "$site" "$link"
+    created=yes
+  fi
+  #{switchRoute(host,secure,marker,kind,if kind is 'node' then health otherwise '/')}
+  #{persist}
+  """
+
+# Emit fixed labels instead of exposing PM2's environment or app logs.
+# A failed check should still show the other layers to the operator.
+status = (host, secure, identity, marker, kind, health) ->
+  {web} = layout marker
+  path = if kind is 'node' then health otherwise '/_wardell/ready'
+  service = if kind is 'static' then '''
+    if test -s "$port/index.html"; then echo 'Static files ready'; else echo 'Static files down'; fi
+    ''' otherwise """
+    if test -S /var/lib/#{web}/.pm2/rpc.sock && web pm2 pid "earvin-$port" | grep -Eq '^[1-9][0-9]*$'; then echo 'PM2 online'; else echo 'PM2 down'; fi
+    if body=$(curl -fsS --max-time 5 "http://127.0.0.1:$port#{path}"); then
+      if test "#{path}" = /_wardell/ready && echo "$body" | grep -q '"incomplete":true'; then echo 'App missing assets'; else echo 'App ready'; fi
+    else echo 'App down'; fi
+    """
+  suffix = if kind is 'node' then path otherwise '/'
+  url = if secure then "--resolve #{host}:443:127.0.0.1 https://#{host}#{suffix}" otherwise "http://127.0.0.1:$edge#{suffix}"
+  """
+  #{runtime(marker)}
+  test "$(cat owner)" = #{identity}
+  read -r port commit < active
+  echo "Commit $commit"
+  #{service}
+  if systemctl is-active --quiet nginx; then echo 'NGINX active'; else echo 'NGINX down'; fi
+  if curl --fail --silent --max-time 8 -o /dev/null -H 'Host: #{host}' #{url}; then echo 'Site responding'; else echo 'Site down'; fi
+  """
+
+share {timeline,stage,decide,runtime,routing,history,rollback,firewall,confirmFirewall,layout,markerFor,provision, publicKey, bindings, release, publish, status}

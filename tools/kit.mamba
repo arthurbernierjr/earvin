@@ -1,0 +1,36 @@
+# Prepare Earvin for a matching host that can run the CLI without npm.
+# Install the package tarball in a temporary project with lifecycle scripts
+# disabled. Move MambaScript under Earvin and copy the running Node binary
+# beside it. Revisit that layout if the runtime dependency tree changes.
+# Check CLI help with the bundled Node before copying the tarball to a new
+# path. Send its printed SHA-256 separately so the owner can check the kit
+# before extraction. The application travels in its own signed archive.
+grab fs from 'node:fs'
+grab {join,resolve} from 'node:path'
+grab {tmpdir} from 'node:os'
+grab {execFileSync} from 'node:child_process'
+grab {createHash} from 'node:crypto'
+grab assert from 'node:assert/strict'
+
+assert.equal process.argv.length,3,'Supply a new output file outside the project'
+out = resolve process.argv[2]
+assert.ok not fs.existsSync(out),'Choose a new file'
+root = fs.mkdtempSync join(tmpdir(),'earvin-kit-')
+attempt
+  [pack] = JSON.parse execFileSync 'npm',['pack','--ignore-scripts','--json','--pack-destination',root]
+  fs.writeFileSync join(root,'package.json'),'{"private":true}'
+  execFileSync 'npm',['install','--omit=dev','--ignore-scripts','--no-audit','--no-fund',join(root,pack.filename)],cwd:root
+  modules = join root,'node_modules'
+  app = join root,'earvin'
+  fs.renameSync join(modules,'@codecomeup/earvin'),app
+  fs.mkdirSync join(app,'node_modules')
+  fs.renameSync join(modules,'mambascript'),join(app,'node_modules/mambascript')
+  fs.copyFileSync process.execPath,join(app,'node')
+  fs.chmodSync join(app,'node'),493
+  execFileSync join(app,'node'),['dist/cli/earvin.js','--help'],cwd:app
+  path = join root,'runtime.tgz'
+  execFileSync 'tar',['-czf',path,'-C',app,'.']
+  fs.copyFileSync path,out,fs.constants.COPYFILE_EXCL
+  present createHash('sha256').update(fs.readFileSync(out)).digest('hex'),out
+regardless
+  fs.rmSync root,recursive:yes,force:yes

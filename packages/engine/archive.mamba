@@ -1,0 +1,147 @@
+# Use receive for an operator-supplied file or upload. authenticate checks
+# the complete archive digest and the Ed25519 signature over the version
+# marker and compressed content before decode reads a single index entry.
+# decode also checks the reviewed plan, exact runtime target, byte totals
+# and payload policy. Calling decode alone skips authentication.
+# The optional contentDigest covers the compressed bytes only. Approval
+# and retention identify the entire signed archive by its outer digest.
+#
+# Earvin v1 is a signed, bounded gzip stream. The first decompressed line
+# indexes contiguous byte slices. No tar headers, host paths, dates or links.
+grab fs from 'node:fs'
+grab {sign, verify, createPrivateKey, createPublicKey} from 'node:crypto'
+grab {gzipSync, gunzipSync} from 'node:zlib'
+grab {isDeepStrictEqual} from 'node:util'
+grab {digest} from './source'
+grab {validate, materialize} from './payload'
+
+magic = Buffer.from 'Earvin/1\n'
+limit = 67108864
+expanded = 134217728
+
+# The loaded libc cannot change during this Node process. Read it lazily so
+# planning pays no diagnostic-report cost. Return fresh target objects so a
+# caller changing its own metadata cannot affect subsequent verification.
+libc = nothing
+runtime = ->
+  libc = process.report.getReport().header.glibcVersionRuntime unless libc?
+  platform: process.platform
+  arch: process.arch
+  node: process.versions.node
+  abi: process.versions.modules
+  libc: libc
+
+# Serialize in byte-stable ASCII path order. A signature covers both provenance
+# and content. The caller provides a trusted public key independently at unpack.
+encode = (files, provenance) ->
+  index = []
+  chunks = []
+  forEvery path in Array.from(files.keys()).sort()
+    bytes = files.get path
+    index.push [path, bytes.length]
+    chunks.push bytes
+  header = Buffer.from JSON.stringify({provenance, index}) + '\n'
+  gzipSync Buffer.concat([header].concat(chunks)), level: 6
+
+# Structural checks also apply to archives signed by a mistaken builder.
+decode = (compressed, expected) ->
+  # The gzip trailer hints at the output size. One spare byte lets zlib
+  # finish without allocating and copying a second full-size buffer. A
+  # misleading trailer cannot raise the allocation or expansion limits.
+  hint = compressed.readUInt32LE compressed.length - 4
+  chunkSize = Math.max 16384, Math.min(33554432, hint + 1)
+  raw = gunzipSync compressed, {chunkSize, maxOutputLength: expanded}
+  end = raw.indexOf 10
+  unless end > 0 and end <= 2097152
+    panic make Error 'Invalid release index header'
+  {index, provenance} = JSON.parse raw.subarray(0, end)
+  unless provenance.plan is expected and /^[a-f0-9]{64}$/.test expected
+    panic make Error 'Archive belongs to a different plan'
+  unless isDeepStrictEqual provenance.target, runtime()
+    panic make Error 'Incompatible target platform, architecture, libc or Node runtime'
+  unless Array.isArray(index) and index.length <= 20000
+    panic make Error 'Invalid release index'
+  offset = end + 1
+  files = make Map()
+  previous = ''
+  forEvery [name, size] in index
+    unless name > previous and Number.isSafeInteger(size) and size >= 0 and size <= 33554432
+      panic make Error 'Invalid release ordering or file size'
+    files.set name, raw.subarray(offset, offset + size)
+    previous = name
+    offset += size
+  unless offset is raw.length
+    panic make Error 'Release byte count mismatch'
+  validate files, provenance
+  {files, provenance}
+
+# Keep PEM contents and parser diagnostics out of build logs.
+key = (path, privateKey) ->
+  attempt
+    info = fs.lstatSync path
+    unless info.isFile() and info.size <= 16384 and (not privateKey or (info.mode & 63) is 0)
+      panic make Error 'Check key permissions'
+    pem = fs.readFileSync path, 'utf8'
+    unless privateKey or pem.startsWith '-----BEGIN PUBLIC KEY-----'
+      panic make Error 'Expected public key'
+    value = if privateKey then createPrivateKey pem otherwise createPublicKey pem
+    unless value.asymmetricKeyType is 'ed25519'
+      panic make Error 'Wrong key type'
+    value
+  onFail issue
+    panic make Error 'Supply a valid Ed25519 key outside the project'
+
+# Prefix a fixed length Ed25519 signature. Never trust a key from the file itself.
+seal = (compressed, signer) ->
+  signature = sign nothing, Buffer.concat([magic, compressed]), signer
+  Buffer.concat [magic, signature, compressed]
+
+# Authenticate the exact bytes before decompression. The public digest also
+# binds the operator's choice when several artifacts share the same plan.
+authenticate = (archive, trusted, expected, checksum, reportDigest = yes) ->
+  unless archive.length <= limit and archive.subarray(0, magic.length).equals(magic) and digest(archive) is checksum
+    panic make Error 'Invalid archive format, length or SHA-256'
+  boundary = magic.length + 64
+  compressed = archive.subarray boundary
+  signature = archive.subarray magic.length, boundary
+  unless verify nothing, Buffer.concat([magic, compressed]), trusted, signature
+    panic make Error 'Invalid release signature'
+  # Reconciliation needs the signed provenance, never the informational
+  # compressed-content hash. Always verify the outer digest, signature,
+  # target, index and every payload rule before returning either result.
+  result = decode compressed, expected
+  result.contentDigest = digest compressed if reportDigest
+  result
+
+# Verification and extraction use the same in-memory bytes. Never reopen the
+# input by name after checking it, even when the archive was moved between hosts.
+readArchive = (path, progress) ->
+  info = fs.lstatSync path
+  unless info.isFile() and info.size <= limit
+    panic make Error 'Expected a regular archive up to 64 MiB'
+  unless progress
+    return fs.readFileSync path
+  # Keep the descriptor fixed during a staged transfer. Abandon partial
+  # bytes on interruption. Authentication still covers the entire result.
+  fd = fs.openSync path, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW
+  attempt
+    bytes = Buffer.alloc info.size
+    offset = 0
+    while offset < bytes.length
+      count = fs.readSync fd, bytes, offset, Math.min(262144, bytes.length - offset)
+      panic make Error 'Incomplete release transfer' unless count
+      progress() if offset is 0
+      offset += count
+    bytes
+  regardless
+    fs.closeSync fd
+
+# Traffic holds the exact verified bytes for retention even if the operator
+# moves the original archive during candidate qualification.
+receive = (path, publicPath, expected, checksum, destination) ->
+  bytes = if Buffer.isBuffer(path) then path otherwise readArchive path
+  {files, provenance, contentDigest} = authenticate bytes, key(publicPath, no), expected, checksum
+  materialize destination, files if destination
+  state: 'verified', digest: checksum, contentDigest: contentDigest, files: files.size, bytes: bytes.length, provenance: provenance
+
+share {runtime, encode, decode, key, seal, authenticate, receive, readArchive}

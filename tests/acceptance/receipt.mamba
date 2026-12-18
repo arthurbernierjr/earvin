@@ -1,0 +1,90 @@
+# A self-contained lab handout for the completed Goat Cafe rehearsal.
+# Only render verified hex identifiers. No account, URL or raw report
+# reaches the HTML. Native details elements work without JavaScript.
+# switch.mamba supplies four healthy observations in activation order.
+# The labels and prices describe that specific exercise. Check the expanded
+# details in Chromium at desktop and phone widths and save the HTML and
+# full-page screenshot alongside the NGINX timeline.
+grab fs from 'node:fs'
+grab assert from 'node:assert/strict'
+grab {join} from 'node:path'
+
+# Each card represents one measured observation. Repeating the same
+# archive after a restart should produce a visibly different generation.
+card = (snapshot, title, build) ->
+  {serving, generation, expected} = snapshot
+  assert.match serving, /^[0-9a-f]{64}$/
+  assert.match generation, /^[0-9a-f-]{36}$/
+  assert.match expected.revision, /^[0-9a-f]{40,64}$/
+  """
+  <li><span>#{title}</span><h3>#{build}</h3>
+  <code>#{serving.slice(0,12)}</code>
+  <p>Run &nbsp; #{generation.slice(0,8)}</p>
+  <details><summary>Inspect IDs</summary>
+  <dl><dt>Archive SHA-256</dt><dd>#{serving}</dd>
+  <dt>Git commit</dt><dd>#{expected.revision}</dd>
+  <dt>Generation</dt><dd>#{generation}</dd></dl></details></li>
+  """
+
+renderReceipt = (browser, snapshots) ->
+  assert.equal snapshots.length, 4
+  cards = [
+    card snapshots[0], 'First release', 'r042'
+    card snapshots[1], 'Update', 'r044'
+    card snapshots[2], 'Rollback', 'r042'
+    card snapshots[3], 'Restart', 'r042'
+  ]
+  html = """
+  <!doctype html><html lang="en"><meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+  <title>Goat Cafe · Earvin release receipt</title>
+  <style>
+  *{box-sizing:border-box}body{margin:0;background:#101012;color:#fff9ee;font:17px/1.55 system-ui}
+  main{max-width:1160px;padding:4% 5%;margin:auto}
+  header,span,footer{color:#ffcf63;letter-spacing:.12em;font:bold 13px/1.6 monospace;text-transform:uppercase}
+  h1{font-size:clamp(38px,5vw,65px);line-height:1.05;letter-spacing:-.045em;margin:.52em 0 .3em}
+  p{margin:0;color:#cec8bd;max-width:70ch}
+  ol,section{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;padding:0;margin:32px 0 18px}
+  li,article{list-style:none;min-width:0;border:1px solid #50483a;border-radius:14px;padding:1.2rem;background:#1c1b1c}
+  li:nth-child(3){border-color:#ffcf63;background:#262117}
+  h3,h2{font-size:32px;margin:8px 0;line-height:1.1}code,summary{color:#9ce4ee}
+  li p,dd,dt{font:14px/1.6 monospace}details{margin-top:16px;font-size:15px}summary{cursor:pointer}
+  dd{margin:0;overflow-wrap:anywhere}dt{margin-top:12px;color:#ffcf63}
+  section{grid-template-columns:1fr 1fr;margin:0 0 26px}article{background:transparent;border-style:dashed}
+  footer{border-top:1px solid #50483a;padding-top:18px;margin-top:28px}
+  @media(max-width:900px){ol{grid-template-columns:1fr 1fr}}
+  @media(max-width:530px){ol,section{grid-template-columns:1fr}main{padding:28px 6%}}
+  </style><main>
+  <header>Earvin &nbsp; / &nbsp; Goat Cafe &nbsp; • &nbsp; Local rehearsal</header>
+  <h1>Did the burger roll back?</h1>
+  <p>We paid for lunch, changed the menu price and brought back an earlier release.
+  Look at the archive ID under each version. Which number do you expect on a new order?</p>
+  <ol>#{cards.join('')}</ol>
+  <section><article><span>New order &nbsp; / &nbsp; one burger</span><h2>$8.00</h2>
+  <p>We changed the price from $5.95 in PostgreSQL. The old code reads the current menu.</p></article>
+  <article><span>Paid receipt &nbsp; / &nbsp; two burgers and a taco</span><h2>$13.85</h2>
+  <p>The original order still records two burgers at $5.95 each and one taco at $1.95.</p></article></section>
+  <p>r043 failed its private readiness check and never took traffic. The three r042 cards share the same archive ID. Each has a different run ID because Earvin started a new generation.</p>
+  <footer>Code Come Up &nbsp; / &nbsp; Recorded test results · simulated payment</footer>
+  </main></html>
+  """
+  folder = join 'artifacts', 'nginx'
+  fs.writeFileSync join(folder, 'receipt.html'), html
+  page = waitForIt browser.newPage()
+  attempt
+    waitForIt page.setContent html
+    assert.equal waitForIt page.locator('details').count(), 4
+    forEvery width in [1200, 390]
+      waitForIt page.setViewportSize {width, height: 900}
+      summary = page.locator('summary').first()
+      waitForIt summary.click()
+      assert.equal waitForIt page.locator('dd').first().innerText(), snapshots[0].serving
+      assert.ok waitForIt page.evaluate -> document.documentElement.scrollWidth <= window.innerWidth
+      waitForIt summary.click()
+    waitForIt page.setViewportSize {width: 1200, height: 900}
+    waitForIt page.screenshot {path: join(folder, 'receipt.png'), fullPage: yes}
+  regardless
+    waitForIt page.close()
+
+share {renderReceipt}

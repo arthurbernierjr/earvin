@@ -1,0 +1,41 @@
+# Exercise one direct control and one relocated release against separate real
+# PostgreSQL databases. Only the control can compile in its runtime directory.
+# First build and test the spec app. Repeat its smoke, byte comparisons,
+# HTTP journey and browser checks from the unpacked release, both under
+# Wardell directly and under the private candidate supervisor. Each run
+# gets its own screenshot label and restarts with its original database.
+grab {execFileSync} from 'node:child_process'
+grab {root, withCafe} from './runtime'
+grab {journey} from './contract'
+grab {browsers} from './browser'
+grab {portable} from '../portable'
+grab {withPrivate} from './private'
+grab assert from 'node:assert/strict'
+grab fs from 'node:fs'
+grab {join} from 'node:path'
+
+# Compare actual response bytes to the selected build on disk, including CSS.
+exercise = (directory, release) ->
+  folder = JSON.parse fs.readFileSync join(directory, '.wardell/current.json')
+  run = (label) -> ({origin, smoke, restart}) ->
+    smoke()
+    forEvery name in ['client.js', 'client.css']
+      response = waitForIt fetch "#{origin}/#{name}"
+      assert.equal response.status, 200
+      expected = fs.readFileSync join(directory, '.wardell', folder, 'public', name)
+      assert.deepEqual Buffer.from(waitForIt response.arrayBuffer()), expected
+    waitForIt journey origin, 'wardell'
+    present 'PASS all 10 HTTP routes, separate accounts and concurrent checkout'
+    page = waitForIt fetch origin + '/orders/new'
+    assert.match waitForIt page.text(), /Checking your session/
+    waitForIt browsers origin, restart, label
+    smoke()
+  label = if directory is root then 'cafe' otherwise 'relocated'
+  waitForIt withCafe run(label), directory
+  if release
+    waitForIt withPrivate run('candidate'), directory, release
+
+forEvery args in [['run', 'build'], ['test']]
+  execFileSync 'npm', args, cwd: root, stdio: 'inherit'
+waitForIt exercise root
+waitForIt portable exercise

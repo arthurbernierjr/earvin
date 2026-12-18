@@ -1,0 +1,291 @@
+# This is the private proxy between an edge or local client and a qualified
+# Wardell process. Keep public DNS and certificate work in domain.mamba.
+# route validates a replacement config, publishes digest-specific assets and
+# calls the coordinator around the master start or reload. A fresh readiness
+# response identifies the new generation. drain separately waits for the old
+# workers to exit so requests already accepted can finish on their original app.
+#
+# Linux loopback adapter. Each session owns one unprivileged foreground
+# master, an isolated prefix and only the browser files of verified releases.
+grab {pattern} from './routes'
+grab fs from 'node:fs'
+grab http from 'node:http'
+grab {join} from 'node:path'
+grab {tmpdir} from 'node:os'
+grab {randomUUID} from 'node:crypto'
+grab {spawn, spawnSync} from 'node:child_process'
+grab {setTimeout: sleep} from 'node:timers/promises'
+grab {once} from 'node:events'
+grab {identity, owner, directory} from './ownership'
+grab {signalGroup} from './worker'
+
+# Rewrite the two known Kofu HTML attributes. API responses are JSON and
+# never pass through the HTML filter. Never replay a request on another app.
+configuration = (port, target, generation) ->
+  {digest, drainSeconds, origin} = target
+  allowed = pattern target.routes
+  contract = Buffer.from(JSON.stringify(target.routes)).toString 'base64url'
+  """
+  daemon off;
+  worker_processes 1;
+  worker_shutdown_timeout #{drainSeconds}s;
+  pid master.pid;
+  error_log stderr;
+  events { worker_connections 1024; }
+  http {
+    access_log off;
+    client_body_temp_path body;
+    proxy_temp_path proxy;
+    fastcgi_temp_path fastcgi;
+    uwsgi_temp_path uwsgi;
+    scgi_temp_path scgi;
+    server_tokens off;
+    # Reuse sockets only within this worker's generation. No release
+    # shares a connection with its successor. Retired workers drain in place.
+    upstream candidate {
+      server #{origin.slice(7)};
+      keepalive 24;
+      keepalive_timeout 2s;
+      keepalive_requests 1000;
+    }
+    # Owner-managed edges pin requests to the signed release origin.
+    map_hash_bucket_size 512;
+    map $http_x_earvin_site $wrong_site {
+      default 1;
+      "" 0;
+      "#{target.publicOrigin}" 0;
+    }
+    # An old edge can never forward a retired path to a new generation.
+    map $uri $private_path {
+      default 1;
+      "~#{allowed}" 0;
+    }
+    map $http_x_earvin_site $blocked {
+      "" 0;
+      default $private_path;
+    }
+    map $uri $contract {
+      default "";
+      /_wardell/ready "#{contract}";
+    }
+    server {
+      if ($blocked) { return 404; }
+      if ($wrong_site) { return 421; }
+      listen 127.0.0.1:#{port};
+      location ^~ /_earvin/ {
+        root assets;
+        types { text/javascript js; text/css css; }
+        try_files $uri =404;
+        add_header X-Content-Type-Options nosniff always;
+        add_header Cache-Control "public, max-age=31536000, immutable";
+      }
+      location / {
+        proxy_pass http://candidate;
+        # The cafe menu and response headers fit the first buffer even
+        # on machines with 4 KiB pages. Larger replies can still stream.
+        proxy_buffer_size 16k;
+        proxy_buffers 4 16k;
+        proxy_next_upstream off;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header Connection "";
+        proxy_set_header Accept-Encoding "";
+        proxy_set_header If-None-Match "";
+        proxy_set_header If-Modified-Since "";
+        proxy_set_header Range "";
+        proxy_hide_header X-Earvin-Release;
+        proxy_hide_header X-Earvin-Generation;
+        proxy_hide_header X-Earvin-Routes;
+        add_header X-Earvin-Routes $contract always;
+        proxy_hide_header X-Earvin-Origin;
+        proxy_set_header X-Earvin-Site "";
+        add_header X-Earvin-Origin #{target.publicOrigin} always;
+        proxy_hide_header ETag;
+        proxy_hide_header Cache-Control;
+        add_header Cache-Control no-store always;
+        add_header X-Earvin-Release #{digest} always;
+        add_header X-Earvin-Generation #{generation} always;
+        proxy_read_timeout #{drainSeconds + 5}s;
+        sub_filter_once off;
+        sub_filter 'src="/client.js"' 'src="/_earvin/#{digest}/client.js"';
+        sub_filter 'href="/client.css"' 'href="/_earvin/#{digest}/client.css"';
+      }
+    }
+  }
+  """
+
+# Write and test the exact replacement in the master's own prefix. The
+# previous file and process stay untouched if the parser rejects the input.
+validate = (binary, folder, text) ->
+  pending = join folder, 'pending.conf'
+  fs.writeFileSync pending, text, mode: 384
+  result = spawnSync binary, ['-t', '-p', folder + '/', '-c', 'pending.conf'], timeout: 4000, env: {}
+  unless result.status is 0
+    panic make Error 'NGINX configuration rejected. Check the binary and HTTP sub module'
+  pending
+
+# Connection: close still allows fetch to borrow a pooled socket belonging
+# to a retiring worker. A one-use HTTP agent makes the listener accept a
+# new connection. Never follow redirects or trust a configuration file.
+observe = (origin, name = 'ready') ->
+  attempt
+    reply = waitForIt make Promise (resolve, reject) ->
+      options = {agent: no, signal: AbortSignal.timeout(800)}
+      request = http.get origin + '/_wardell/' + name, options, resolve
+      request.on 'error', reject
+    bytes = 0
+    chunks = []
+    reply.on 'data', (chunk) ->
+      bytes += chunk.length
+      if bytes > 4096
+        reply.destroy make Error 'Oversized readiness response'
+      otherwise
+        chunks.push chunk
+    waitForIt once reply, 'end'
+    if reply.statusCode is 200 and JSON.parse(Buffer.concat(chunks))[name] is yes
+      return {digest: reply.headers['x-earvin-release'], generation: reply.headers['x-earvin-generation']}
+  onFail
+    return nothing
+  nothing
+
+# Use the master's actual child set. A successful reload can keep an old
+# worker alive while a long checkout is still waiting for its response.
+children = (pid) ->
+  path = "/proc/#{pid}/task/#{pid}/children"
+  fs.readFileSync(path, 'utf8').trim().split ' '
+
+# An accepted checkout and a listening socket have different inodes.
+# Snapshot the master's inherited IPv4 listener before reload. During
+# overlap both generations can answer a new readiness request.
+listener = (master, port, address = '0100007F') ->
+  endpoint = address + ':' + port.toString(16).toUpperCase().padStart(4,'0')
+  # Stop at the master's matching inode. The rest of this proc table can
+  # contain thousands of unrelated connections. Keep the incomplete row
+  # for the next read so even a split address is matched exactly.
+  table = fs.openSync '/proc/net/tcp', 'r'
+  attempt
+    block = Buffer.allocUnsafe 4096
+    carry = ''
+    while count = fs.readSync table, block, 0, block.length, nothing
+      lines = (carry + block.toString('ascii', 0, count)).split '\n'
+      carry = lines.pop()
+      forEvery line in lines when line.includes endpoint
+        fields = line.trim().split /\s+/
+        if fields[1] is endpoint and fields[3] is '0A'
+          inode = Number fields[9]
+          path = "/proc/#{master}/fd"
+          forEvery fd in fs.readdirSync path
+            if fs.statSync(join(path,fd), throwIfNoEntry: no)?.ino is inode
+              return {fd, inode}
+  regardless
+    fs.closeSync table
+  panic make Error 'Could not identify the NGINX listener before reload'
+
+# A worker may exit between polls. A missing descriptor also means the
+# old listener is closed. Other requests can finish on their own sockets.
+accepting = (pid, socket) ->
+  # During exit Linux can briefly refuse a descriptor lookup. Treat
+  # uncertain workers as still accepting. Both promotion and TLS reload
+  # poll under a deadline and must confirm their own new generation.
+  attempt
+    stat = fs.statSync "/proc/#{pid}/fd/#{socket.fd}", throwIfNoEntry: no
+    stat?.ino is socket.inode
+  onFail fault
+    panic fault unless fault.code in ['ESRCH','ENOENT','EACCES']
+    yes
+
+# Poll for a transition, including the first few refused connections during
+# startup. A deadline leaves the supervisor responsible for both candidates.
+awaitChange = (check, budget) ->
+  started = performance.now()
+  expires = started + budget
+  # Most worker handoffs complete in the first few milliseconds. Back
+  # off to the regular interval while an actual request drains.
+  interval = 2
+  until waitForIt check()
+    if performance.now() >= expires
+      panic make Error 'Could not confirm the NGINX transition'
+    waitForIt sleep interval
+    # Catch short reloads promptly, then back off for long-lived requests.
+    ceiling = if performance.now() - started < 160 then 5 otherwise 25
+    interval = Math.min ceiling, interval * 2
+  return
+
+# The session uses a single port and one trust boundary. Only the engine
+# supplies targets, using the status of a newly qualified private process.
+checkPort = (port) ->
+  unless Number.isInteger(port) and 1024 <= port <= 65535
+    panic make Error 'Supply an unprivileged loopback port'
+
+proxy = (port, binary, saved) ->
+  checkPort port
+  origin = "http://127.0.0.1:#{port}"
+  folder = if saved then directory(saved.folder, 'nginx') otherwise fs.mkdtempSync join(tmpdir(), 'earvin-nginx-')
+  master = nothing
+  leader = nothing
+  closed = nothing
+  limit = 0
+  if saved?.pid
+    leader = owner saved.pid, saved.stamp
+    master = leader
+    limit = saved.limit
+
+  # Capture the actual master and deadline independently of nginx.conf.
+  snapshot = -> {folder, limit, pid: leader?.pid, stamp: leader?.stamp}
+  alive = -> leader?.alive()
+
+  # Expose the published files only. A later reload does not prune files
+  # that an earlier document may still be waiting to fetch.
+  route = (target, files, intent, applied) ->
+    generation = randomUUID()
+    path = join folder, 'assets/_earvin', target.digest
+    pending = validate binary, folder, configuration(port, target, generation)
+    unless fs.existsSync path
+      fs.mkdirSync join(folder, 'assets/_earvin'), recursive: yes
+      staging = fs.mkdtempSync join(folder, 'assets-')
+      forEvery name in ['client.js', 'client.css']
+        fs.writeFileSync join(staging, name), files[name]
+      fs.renameSync staging, path
+    socket = listener master.pid, port if master
+    fs.renameSync pending, join(folder, 'nginx.conf')
+    previous = limit
+    limit = target.drainSeconds * 1000
+    change = {generation, previous}
+    if master
+      change.retiring = children master.pid
+      intent change
+      master.kill 'SIGHUP'
+    otherwise
+      intent change
+      master = spawn binary, ['-p', folder + '/', '-c', 'nginx.conf'], {detached: yes, stdio: 'ignore', env: {}}
+      closed = once master, 'exit'
+      leader = owner master.pid, identity(master.pid)
+    applied change
+    ready = ->
+      return no if socket and change.retiring.some((pid) -> accepting pid, socket)
+      seen = waitForIt observe origin
+      seen?.generation is generation and seen.digest is target.digest
+    waitForIt awaitChange ready, 4000
+    change
+
+  # NGINX serves new traffic during this wait. Do not send SIGTERM to the
+  # former Wardell process until every retiring worker has left the master.
+  drain = (change) ->
+    return unless change.retiring
+    finished = ->
+      current = children master.pid
+      change.retiring.every (pid) -> pid not in current
+    waitForIt awaitChange finished, change.previous + 2000
+
+  # QUIT is graceful. Cap cleanup of the process group if a master stalls.
+  stop = ->
+    if master and master is leader
+      waitForIt leader.stop 'SIGQUIT', performance.now() + limit + 2000
+    otherwise if master and master.kill 'SIGQUIT'
+      timer = setTimeout signalGroup, limit + 2000, master.pid, 'SIGKILL'
+      waitForIt closed
+      clearTimeout timer
+    fs.rmSync folder, recursive: yes, force: yes
+  {origin, route, drain, stop, snapshot, alive}
+
+share {checkPort, proxy, observe, awaitChange, listener, accepting, children}

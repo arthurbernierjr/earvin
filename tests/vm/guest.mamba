@@ -1,0 +1,78 @@
+# Disposable VM test fixture only. Installed outside the package. The
+# second serial device is attached to a private host-side Unix socket.
+# This privileged script checks the disposable marker, initializes a new
+# PostgreSQL cluster, approves r042 setup and starts the guest services.
+# Console actions can fill the root disk, edit prices, revoke credentials
+# or restart services. Acknowledge an action only after the command returns.
+# See README.md for the required guest accounts, paths and device mapping.
+grab fs from 'node:fs'
+grab {execFileSync} from 'node:child_process'
+grab {createInterface} from 'node:readline'
+grab {randomBytes} from 'node:crypto'
+grab assert from 'node:assert/strict'
+
+assert.equal fs.readFileSync('/fixture/earvin-test-only', 'utf8').trim(), 'disposable'
+pg = '/var/lib/pgsql'
+agent = '/var/lib/earvin-agent'
+cli = '/opt/earvin/dist/cli/earvin.js'
+run = (bin, args, uid = 0, gid = uid) ->
+  execFileSync bin, args, {uid, gid, stdio: ['ignore', 'pipe', 'inherit'], encoding: 'utf8'}
+postgres = (name, args) -> run '/usr/lib/postgresql/16/bin/' + name, args, 900
+control = (args) -> run '/usr/bin/systemctl', args
+owner = (args) -> run process.execPath, [cli].concat(args), 901
+start = -> postgres 'pg_ctl', ['-D', pg, '-l', pg + '/server.log', '-o', "-k /run/pgsql -h ''", '-w', 'start']
+setup = ->
+  forEvery folder in [pg, '/run/pgsql']
+    fs.mkdirSync folder, {recursive: yes}
+    fs.chownSync folder, 900, 900
+  run '/bin/busybox', ['chown','-R','901:901',agent]
+  postgres 'initdb', ['-D', pg, '-U', 'wardell', '--no-locale', '--encoding=UTF8', '--auth-local=trust', '--auth-host=reject']
+  start()
+  values =
+    POSTGRES_URI: 'postgresql://wardell@localhost/postgres?host=%2Frun%2Fpgsql&sslmode=disable'
+    SECRET: randomBytes(48).toString 'hex'
+    KOFU_SESSION_KEY: randomBytes(48).toString 'hex'
+    EARVIN_APPLICATION: 'goat-cafe'
+    EARVIN_SITE: 'https://goat.codedysseus.example'
+    EARVIN_PORT: '18080'
+    EARVIN_PUBLIC_KEY: '/fixture/trusted.pem'
+    EARVIN_VERSIONS: '/fixture/bindings.json'
+  fs.writeFileSync '/etc/earvin/cafe.env', Object.entries(values).map(([k,v]) -> k + '=' + v).join('\n'), mode: 384
+  fs.chownSync '/fixture/r042.earvin', 902, 902
+  report = JSON.parse fs.readFileSync '/fixture/r042.json'
+  forEvery mode in ['init','seed']
+    args = [cli, 'state-' + mode, '--archive','/fixture/r042.earvin','--expect',report.provenance.plan,'--digest',report.digest,'--public-key',values.EARVIN_PUBLIC_KEY,'--approve-' + mode]
+    execFileSync process.execPath, args, {uid: 902, gid: 902, env: values, stdio: ['ignore','pipe','inherit']}
+  fs.unlinkSync '/fixture/r042.earvin'
+  control ['start','earvin-agent.service']
+  present 'READY'
+
+# Real disk pressure is confined to the VM's sparse disposable filesystem.
+command = (line) ->
+  consider line
+    when 'low'
+      {bavail, bsize} = fs.statfsSync '/'
+      run '/bin/busybox', ['fallocate','-l',String(bavail * bsize - 402653184),'/pressure']
+    when 'free'
+      fs.unlinkSync '/pressure'
+    when 'revoke'
+      owner ['revoke',agent]
+    when 'price'
+      postgres 'psql', ['-U','wardell','-h','/run/pgsql','-d','postgres','-c',"""UPDATE public."wardell_Item" SET "priceCents"=800 WHERE name='Hamburger'"""]
+    when 'restart'
+      control ['stop','earvin-agent.service','earvin-receiver.service']
+      postgres 'pg_ctl', ['-D', pg, '-m', 'fast','-w','stop']
+      start()
+      control ['start','earvin-agent.service']
+    when 'check'
+      forEvery [name, id] in [['earvin-agent', 901],['earvin-receiver', 902]]
+        pid = control(['show',name,'-p','MainPID','--value']).trim()
+        assert.equal fs.statSync('/proc/' + pid).uid, id
+    when 'ready'
+      control ['is-active', 'earvin-agent','earvin-receiver']
+    otherwise
+      panic make Error 'Unknown fixture operation'
+  present 'DONE-' + line
+
+setup()
+createInterface(input: process.stdin).on 'line', command

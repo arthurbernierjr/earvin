@@ -1,0 +1,63 @@
+# Wardell calls createCafe for startup and explicit seeding. The test suite
+# also calls it directly so two cafes can have independent stores and keys.
+# Only development and test instances without a configured store get an
+# in-memory menu on boot and may use a temporary signing key.
+#
+# Mount the API first. Its bearer verifier maps the signed user ID to the
+# User account that controllers receive. WARDELL_KOFU selects the compiled
+# pages in an Earvin release. The static fallback leaves /api to the router.
+grab {application, env} from '@codecomeup/wardell'
+grab {memory, configured, postgres} from '@codecomeup/wardell/data'
+grab {bearer} from '@codecomeup/wardell/auth'
+grab api from './routes/api.mamba'
+grab seed from './database/seed.mamba'
+grab User from './models/User.mamba'
+grab Category from './models/Category.mamba'
+grab Item from './models/Item.mamba'
+grab Order from './models/Order.mamba'
+
+# Compose one cafe with its own settings, database and frontend directory.
+createCafe = (settings = process.env, directory = 'public') ->
+  config = env settings
+  local = config.get('NODE_ENV') in ['test', 'development']
+  # Reuse a bounded set of PostgreSQL statements for repeated account
+  # checks and cart writes. Ambiguous settings still go through Wardell's
+  # normal validator. Every execution reads the current rows.
+  store = if config.get('POSTGRES_URI') and config.get('MONGO_URI') is missing and config.get('SQLITE_FILE') is missing
+    postgres config.required('POSTGRES_URI'), statementLimit: 32
+  otherwise
+    configured config
+  temporary = local and not store
+  unless store or temporary
+    panic make Error 'Configure MONGO_URI, POSTGRES_URI or SQLITE_FILE before starting Goat Cafe'
+  database = store orElse memory()
+  signing = if temporary then config.secretOrTemporary 'SECRET' otherwise config.required 'SECRET'
+
+  auth = bearer
+    key: signing
+    lifetime: '24h'
+    account: User
+    subject: 'user._id'
+    unauthorized: 'Unauthorized You Shall Not Pass'
+
+  app = application
+    port: config.port()
+    # Earvin passes the signed drain budget. Keep Wardell's local default otherwise.
+    shutdownMs: Number config.get 'EARVIN_DRAIN_MS', '5000'
+    database: database
+    models: [User, Category, Item, Order]
+    auth: auth
+    validationStatus: 400
+    authThrottle: ['/api/users', '/api/users/login']
+
+  # Keep a failed PostgreSQL menu setup from leaving partial dishes behind.
+  prepareMenu = -> if config.get('POSTGRES_URI') then app.transaction seed otherwise seed()
+  app.seed prepareMenu, onBoot: temporary
+  app.mount api
+  if config.get('WARDELL_KOFU') is 'yes'
+    app.kofu root: __dirname
+  otherwise
+    app.frontend directory, fallback: 'index.html', except: '/api'
+  app
+
+share createCafe

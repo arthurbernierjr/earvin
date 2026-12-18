@@ -1,0 +1,354 @@
+# Follow stage through qualify to see where a signed upload becomes pending.
+# Promotion needs the staged digest. Rollback and resume instead authenticate
+# retained bytes for review, then qualify them again on token confirmation.
+# activate records intent before asking NGINX to change generations. After
+# that point an uncertain result needs reconciliation with the live listener.
+# finish commits the activation before retiring the old application, leaving
+# a checkpoint that lets a replacement coordinator finish interrupted cleanup.
+#
+# A console owns one proxy, one private release store and at most two live
+# applications. A rollback reuses signed code and the current database independently.
+grab {randomUUID} from 'node:crypto'
+grab {proxy, checkPort, observe} from './nginx'
+grab {startCandidate} from './candidate'
+grab {advance} from './lifecycle'
+grab {healthy} from './probes'
+grab {readArchive, authenticate, key} from './archive'
+grab {descriptor, adopt, matches, abandon} from './recovery'
+grab {report} from './diagnostics'
+grab {catalog} from './retention'
+
+# Example: session = traffic 18080, publicKey, process.env, undefined, {store}
+# A versions callback reads the operator's current inventory for every check.
+traffic = (port, publicKey, bindings, binary = process.env.EARVIN_NGINX orElse '/usr/sbin/nginx', options = {}) ->
+  {POSTGRES_URI, SECRET, KOFU_SESSION_KEY} = bindings
+  env = {POSTGRES_URI, SECRET, KOFU_SESSION_KEY}
+  checkPort port
+  shelf = catalog options.store
+  saved = shelf.load()
+  if saved and port isnt saved.port
+    shelf.close()
+    panic make Error 'Reconnect using the original traffic port'
+  gateway = proxy port, binary, saved?.proxy
+  origin = gateway.origin
+  current = adopt saved?.current
+  pending = adopt saved?.pending
+  change = saved?.change orElse nothing
+  request = saved?.request
+  digest = saved?.digest
+  scratch = saved?.scratch
+  committed = saved?.phase is 'committed'
+  preview = nothing
+  operation = nothing
+  closing = no
+  state = if saved then 'reconciling' otherwise 'idle'
+
+  # Each durable boundary describes both slots. SQLite commits the new
+  # activation and the committed checkpoint in one transaction.
+  entry = (phase) ->
+    {port, request, digest, phase, change, scratch, generation: change?.generation orElse current?.generation orElse nothing, proxy: gateway.snapshot(), current: descriptor(current), pending: descriptor(pending)}
+  checkpoint = (phase, archive) ->
+    shelf.save entry(phase), archive
+    options.progress phase if options.progress
+    return
+  idle = -> state = if current then 'active' otherwise 'idle'
+  # Duplicate IDs return a receipt for the original operation. Never
+  # associate them with a different archive, even after a later rollback.
+  duplicate = (id, target) ->
+    unless typeof id is 'string' and /^[a-zA-Z0-9_-]{1,80}$/.test id
+      panic make Error 'Use a short request ID with letters, digits, hyphens or underscores'
+    prior = shelf.last id
+    return nothing unless prior
+    if prior.digest isnt target
+      panic make Error 'Conflicting archive for an existing request ID'
+    {duplicate: yes, requestId: id, digest: target, phase: prior.phase}
+
+  # Only a fresh response identifies the target. Last activation history
+  # remains useful after restarting, when there is no listener yet.
+  status = ->
+    seen = if state in ['idle', 'stopped'] then nothing otherwise waitForIt observe origin
+    if state is 'active' and not matches(current, seen)
+      state = 'reconciling'
+    {state, origin, observed: seen?.digest orElse nothing, staged: pending?.digest orElse nothing, generation: seen?.generation orElse nothing}
+
+  # A post-signal failure needs operator inspection. Do not propose restoring
+  # data, or guess which worker took the last request.
+  releases = ->
+    retained = shelf.list()
+    recovery = if state is 'reconciling'
+      'Inspect the live target and application records before stopping. Candidate handles are reserved.'
+    otherwise if not current and retained.length
+      'Review resume to start the last confirmed release.'
+    otherwise if retained.length > 1
+      "Review rollback #{retained[1].digest} to restore the previous code."
+    otherwise
+      'No previous release available.'
+    {retained, events: shelf.events(), recovery, journal: shelf.history()}
+
+  # Serialize ownership changes including shutdown. An ambiguous reload
+  # pins both processes until the operator ends the session.
+  exclusive = (work, recovery = no) ->
+    if closing or operation or (not recovery and state is 'reconciling')
+      panic make Error 'Traffic session is busy, stopping or awaiting reconciliation'
+    operation = Promise.resolve().then work
+    attempt
+      waitForIt operation
+    regardless
+      operation = nothing
+
+  # Sample a stable pair of slots. Unlike status, a failed observation
+  # cannot change the coordinator state or trigger recovery. Allow reading
+  # the journal even when a switch requires manual reconciliation.
+  diagnose = -> exclusive (-> report origin, state, current, pending, shelf.recent()), yes
+
+  # Recheck every reference, including optional bindings, if an external
+  # inventory is configured. PostgreSQL still enforces the app contract.
+  available = (versions) ->
+    live = options.versions() if options.versions
+    forEvery [name, version] in Object.entries versions
+      unless Number.isSafeInteger(version) and version > 0
+        panic make Error 'Expected positive binding versions'
+      if options.versions and live?[name] isnt version
+        panic make Error 'Release requires a retired or unavailable binding version'
+    return
+
+  # Use signed metadata exclusively. Never allow a console entry to choose
+  # the retention depth or associate a different app with an existing store.
+  describe = (provenance) ->
+    {commit, application, candidate} = provenance
+    {schema, origin: site, versions, keepReleases, drainSeconds} = candidate
+    unless Number.isInteger(keepReleases) and 2 <= keepReleases <= 50
+      panic make Error 'Rebuild with a signed retention limit between 2 and 50'
+    if options.scope and (options.scope.application isnt application or options.scope.site isnt site)
+      panic make Error 'Release does not match this server'
+    [latest] = shelf.list()
+    if latest and (latest.application isnt application or latest.site isnt site)
+      panic make Error 'Use a separate release store for each application and origin'
+    available versions
+    {application, commit, schema, site, versions, keepReleases, drainSeconds}
+
+  # A retained artifact goes through exactly the same private boot and
+  # compatibility checks as a new one. The caller never supplies metadata.
+  qualify = (release, action) ->
+    {archive, digest, fingerprint} = release
+    metadata = nothing
+    inspect = (provenance) -> metadata = describe provenance
+    preparing = (folder) ->
+      scratch = folder
+      checkpoint 'qualifying'
+    # The signature and site policy have passed. While the private worker
+    # boots, persist the verified bytes once. They are invisible to list()
+    # until activation commits. Retained releases already have that row.
+    started = ->
+      checkpoint 'booting', archive if action is 'promote'
+    attempt
+      handle = waitForIt startCandidate {archive, digest, fingerprint, publicKey}, env, {inspect, preparing, started}
+    regardless
+      scratch = nothing
+    pending = {handle, digest, fingerprint, state: 'ready', metadata, action}
+    checkpoint 'ready'
+    {state: 'ready', digest, fingerprint, requestId: request}
+
+  stage = (release, upload) -> exclusive ->
+    id = release.requestId orElse randomUUID()
+    prior = duplicate id, release.digest
+    return prior if prior
+    if pending or preview or current?.digest is release.digest
+      panic make Error 'Approve or discard the pending candidate and choose a different release'
+    retained = shelf.list()
+    if retained.length and not current
+      panic make Error 'Resume the last confirmed release first'
+    if retained.some (item) -> item.digest is release.digest
+      panic make Error 'Use rollback to review a retained release'
+    unless typeof release.digest is 'string' and /^[0-9a-f]{64}$/.test release.digest
+      panic make Error 'Expected a release SHA-256'
+    request = id
+    digest = release.digest
+    attempt
+      checkpoint 'receiving'
+      bytes = upload orElse readArchive release.archive, -> checkpoint 'transferring'
+      waitForIt qualify {archive: bytes, digest, fingerprint: release.fingerprint}, 'promote'
+    onFail issue
+      checkpoint 'rejected'
+      panic issue
+
+  # A preview or reattachment uses the signed policy after validating the
+  # entire archive. Avoid computing a second hash used only in reports.
+  review = (bytes, fingerprint, digest) ->
+    signed = authenticate bytes, key(publicKey, no), fingerprint, digest, no
+    describe signed.provenance
+
+  # Preview authenticates the actual retained bytes without starting code.
+  # One token is valid for this review only, even for a repeat rollback.
+  plan = (digest) -> exclusive ->
+    panic make Error 'Discard the pending decision first' if pending or preview
+    fromDigest = current?.digest orElse nothing
+    if digest?
+      unless current and digest isnt fromDigest
+        panic make Error 'Rollback needs a running application and a different retained release'
+      action = 'rollback'
+    otherwise
+      [latest] = shelf.list()
+      unless latest and not current
+        panic make Error 'Resume needs an idle session with a retained release'
+      digest = latest.digest
+      action = 'resume'
+    {archive, fingerprint} = shelf.read digest
+    metadata = review archive, fingerprint, digest
+    approval = randomUUID()
+    preview = {action, digest, approval}
+    {action, fromDigest, digest, fingerprint, metadata, approval, database: 'unchanged', checks: 'Private startup and readiness required on confirmation'}
+
+  discard = -> exclusive ->
+    panic make Error 'No staged release or plan' unless pending or preview
+    if pending
+      waitForIt pending.handle.stop()
+      pending = nothing
+      checkpoint 'discarded'
+    preview = nothing
+    status()
+
+  # Commit exactly once even if killed between SQLite commit and retiring
+  # the old app. The stored phase allows a restart to finish cleanup only.
+  finish = ->
+    unless committed
+      shelf.record pending.action, current?.digest orElse nothing, pending, entry('committed')
+      committed = yes
+      options.progress 'committed' if options.progress
+    waitForIt current.handle.stop() if current
+    # A full disk can still reject the last checkpoint. Keep change and
+    # both slot identities intact until the database accepts the final
+    # snapshot. Reconciliation must never stop the already serving worker.
+    finalRecord = entry 'active'
+    finalRecord.current = finalRecord.pending
+    finalRecord.pending = finalRecord.change = nothing
+    shelf.save finalRecord
+    options.progress 'active' if options.progress
+    current = pending
+    pending = nothing
+    change = nothing
+    state = 'active'
+    committed = no
+    {state, origin, observed: current.digest, action: current.action, requestId: request}
+
+  # Wait for the same NGINX worker set captured before the reload signal.
+  # No customer request is ever issued by this recovery path.
+  drain = ->
+    state = 'draining'
+    checkpoint 'draining'
+    waitForIt gateway.drain change
+    unless matches pending, waitForIt observe origin
+      panic make Error 'Serving release could not be confirmed after drain'
+    finish()
+
+  # An interrupted transfer or private start has no permission to switch.
+  # Once reload intent was recorded, only the new generation can finish it.
+  reconcile = ->
+    work = ->
+      return status() unless state is 'reconciling'
+      attempt
+        if change
+          unless gateway.alive() and matches(pending, waitForIt observe origin)
+            panic make Error 'Unconfirmed generation'
+          bytes = shelf.incoming pending.digest
+          pending.metadata = review bytes, pending.fingerprint, pending.digest
+          if committed
+            waitForIt finish()
+          otherwise
+            waitForIt drain()
+        otherwise
+          if current
+            unless gateway.alive() and matches(current, waitForIt observe origin)
+              panic make Error 'Unconfirmed original release'
+            retained = shelf.read current.digest
+            current.metadata = review retained.archive, current.fingerprint, current.digest
+          if scratch
+            abandon scratch
+            scratch = nothing
+          waitForIt pending.handle.stop() if pending
+          pending = nothing
+          idle()
+          if shelf.last(request).phase in ['receiving', 'transferring', 'qualifying', 'booting', 'ready', 'approved', 'switching']
+            checkpoint 'interrupted'
+      onFail
+        state = 'reconciling'
+      status()
+    exclusive work, yes
+
+  # Record the chosen generation and retiring workers before the signal.
+  # Nothing after that point may assume the old release is still serving.
+  activate = ->
+    next = pending
+    step = (name) ->
+      state = advance(next, name, next.fingerprint).state
+      next.state = state
+      checkpoint state
+    intent = (proposed) ->
+      change = proposed
+      next.generation = change.generation
+      checkpoint 'reload-intent'
+    applied = -> checkpoint 'reloading'
+    attempt
+      step 'approved'
+      target = next.handle.status()
+      unless target.state is 'ready' and waitForIt healthy(target.origin, 'ready', AbortSignal.timeout(2500))
+        panic make Error 'Staged release lost readiness'
+      available next.metadata.versions
+      # The archive is durable. Persist the operator decision independently
+      # before any change to the listener or the worker's lease.
+      step 'switching'
+      next.handle.lease() if options.store
+      waitForIt gateway.route target, next.handle.browserFiles(), intent, applied
+      step 'checking'
+      waitForIt drain()
+    onFail issue
+      if change
+        state = 'reconciling'
+        checkpoint 'reconciling' unless committed
+      otherwise
+        waitForIt next.handle.stop()
+        pending = nothing
+        idle()
+        checkpoint 'rejected'
+      panic issue
+
+  promote = (approval, id) -> exclusive ->
+    if id?
+      prior = duplicate id, approval
+      return prior if prior and prior.phase isnt 'ready'
+      panic make Error 'Unknown promotion request ID' unless id is request
+    unless pending and approval is pending.digest
+      panic make Error 'Approve the exact staged SHA-256'
+    activate()
+
+  confirm = (approval) -> exclusive ->
+    unless preview and approval is preview.approval
+      panic make Error 'Confirm the current rollback or resume approval token'
+    digest = preview.digest
+    action = preview.action
+    preview = nothing
+    request = randomUUID()
+    attempt
+      waitForIt qualify shelf.read(digest), action
+    onFail issue
+      checkpoint 'rejected'
+      panic issue
+    activate()
+
+  # Stop admitting requests before releasing the applications and catalog.
+  stop = ->
+    closing = yes
+    waitForIt Promise.allSettled [operation]
+    waitForIt gateway.stop()
+    abandon scratch if scratch
+    waitForIt pending.handle.stop() if pending
+    waitForIt current.handle.stop() if current
+    pending = nothing
+    current = nothing
+    unless state is 'stopped'
+      shelf.clear()
+      shelf.close()
+    state = 'stopped'
+  {origin, reconcile, stage, promote, discard, status, releases, diagnose, trace: shelf.trace, plan, confirm, stop}
+
+share {traffic}

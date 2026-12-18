@@ -1,0 +1,201 @@
+# Follow invite, enroll and claim to see how a five-minute ticket becomes a
+# reusable operator profile. The client pins the supplied leaf certificate
+# and checks the hostname. Keep both the invitation and profile private.
+# The agent checks the grant again after receiving an upload and forwards
+# the bytes and operation over the receiver socket without the bearer token.
+# If a reply is lost, check the original request ID before retrying a change.
+#
+# The owner transfers a short-lived ticket and the dedicated TLS certificate
+# out of band. Only hashes of tickets and operator credentials live on disk
+# at the agent. The cafe account has no access to this database.
+grab fs from 'node:fs'
+grab {join} from 'node:path'
+grab {checkServerIdentity} from 'node:tls'
+grab {randomBytes, X509Certificate} from 'node:crypto'
+grab {DatabaseSync} from 'node:sqlite'
+grab http from 'node:http'
+grab https from 'node:https'
+grab {once} from 'node:events'
+grab {digest} from './source'
+grab {readArchive} from './archive'
+
+secret = -> randomBytes(32).toString 'hex'
+privateFile = (file, value) ->
+  fs.writeFileSync file, JSON.stringify(value), {mode: 384, flag: 'wx'}
+
+# A single conditional update consumes the invitation even if two operators
+# submit it concurrently. Revocation invalidates open invitations as well.
+access = (root) ->
+  db = make DatabaseSync join(root, 'access.sqlite')
+  db.exec 'CREATE TABLE IF NOT EXISTS grants (hash TEXT PRIMARY KEY, expires INTEGER)'
+  invite = (url, file) ->
+    ticket = secret()
+    cert = fs.readFileSync join(root, 'host.crt'), 'utf8'
+    expires = Date.now() + 300000
+    privateFile file, {url, cert, ticket, expires}
+    db.prepare('INSERT INTO grants VALUES (?, ?)').run digest(ticket), expires
+    {expires}
+  claim = (ticket, hash) ->
+    result = db.prepare('UPDATE grants SET hash=?, expires=NULL WHERE hash=? AND expires>?').run hash, digest(ticket), Date.now()
+    result.changes is 1
+  waiting = (token) ->
+    Boolean db.prepare('SELECT 1 FROM grants WHERE hash=? AND expires>?').get digest(token), Date.now()
+  # Reuse the statement, never its answer. Both checks around an upload
+  # must see a revocation committed by a separate owner process.
+  paired = db.prepare 'SELECT 1 FROM grants WHERE hash=? AND expires IS NULL'
+  permits = (token) -> Boolean paired.get digest(token)
+  revoke = ->
+    revoked: db.prepare('DELETE FROM grants').run().changes
+  {invite, claim, waiting, permits, revoke, close: -> db.close()}
+
+# Enrollment and uploads must finish before the agent authorizes them.
+# A length-zero HTTP request has no remaining bytes. Ordinary replies
+# usually fit in one chunk, so avoid copying them through a Blob.
+empty = Buffer.alloc 0
+readBody = (message) ->
+  if message.headers['content-length'] is '0'
+    message.resume()
+    return empty
+  pieces = []
+  message.on 'data', (chunk) -> pieces.push chunk
+  waitForIt once message, 'end'
+  if pieces.length is 1 then pieces[0] otherwise Buffer.concat pieces
+
+# Share a single bounded request protocol across the HTTPS client and the
+# local socket. Only HTTPS receives the operator's bearer credential.
+send = (transport, options, route, body) ->
+  waitForIt make Promise (resolve, reject) ->
+    settings = Object.assign {agent: no}, options, {method: 'POST', path: route, signal: AbortSignal.timeout(720000)}
+    req = transport.request settings
+    req.once 'error', reject
+    req.once 'response', resolve
+    req.setHeader 'Content-Length', body.length
+    req.end body
+
+# A long-lived operator can follow enrollment with a read without paying
+# for another handshake. A different origin, trust file or validity window
+# always starts from scratch. Never store the ticket or bearer in the pool.
+recent = nothing
+channel = (url, cert, fresh) ->
+  now = Date.now()
+  if recent and recent.url is url and recent.cert is cert and recent.start <= now < recent.end
+    return {verify: recent.verify, pool: no} if fresh
+    return recent
+  leaf = make X509Certificate cert
+  pin = leaf.fingerprint256
+  verify = (name, peer) ->
+    return make Error 'Server certificate changed' unless peer.fingerprint256 is pin
+    checkServerIdentity name, peer
+  return {verify, pool: no} if fresh
+  # Disable session resumption so every new socket must pass the pin check.
+  pool = make https.Agent {keepAlive: yes, maxFreeSockets: 1, maxCachedSessions: 0, timeout: 4500}
+  recent = {url, cert, verify, pool, start: Date.parse(leaf.validFrom), end: Date.parse(leaf.validTo)}
+
+# Never retry a POST. Mutating deployment commands use one-shot sockets.
+# Pass fresh=yes to measure an independent preflight in a resident process.
+exchange = (profile, route, body, fresh = no) ->
+  {url, cert, token} = profile
+  host = make URL url
+  unless host.protocol is 'https:' and host.origin is url and typeof cert is 'string' and cert.length
+    panic make Error 'Expected an HTTPS origin with a trusted server certificate'
+  {verify, pool} = channel url, cert, fresh
+  reuse = route in ['/pair','/preflight','/status','/releases','/report'] or route.startsWith '/trace/'
+  options =
+    hostname: host.hostname
+    port: host.port
+    agent: if reuse then pool otherwise no
+    checkServerIdentity: verify
+    ca: cert
+    rejectUnauthorized: yes
+    headers: {authorization: "Bearer #{token}"}
+  reply = waitForIt send https, options, route, body
+  result = JSON.parse (waitForIt readBody reply).toString()
+  panic make Error result.error unless reply.statusCode is 200
+  result
+
+# Reserve the private profile before spending its ticket. A failed exchange
+# never overwrites a previously paired operator's file.
+enroll = (file, destination) ->
+  {url, cert, ticket} = JSON.parse fs.readFileSync file
+  token = secret()
+  privateFile destination, {url, cert, token}
+  attempt
+    waitForIt exchange {url, cert, token: ticket}, '/pair', Buffer.from(digest token)
+  onFail issue
+    fs.unlinkSync destination
+    panic issue
+
+# Example: earvin remote operator.json stage r044.earvin PLAN SHA ID
+# Only the file bytes cross the wire. The receiver never takes a host path.
+remote = (file, action, args, fresh = no) ->
+  profile = JSON.parse fs.readFileSync file
+  body = if action is 'stage' then readArchive(args.shift()) otherwise empty
+  route = '/' + [action].concat(args).join('/')
+  exchange profile, route, body, fresh
+
+# The agent replies with fixed public errors. A partial HTTP body cannot
+# reach an application operation, even after its headers were accepted.
+respond = (res, code, value) ->
+  text = JSON.stringify value
+  res.writeHead code, {'Content-Length': Buffer.byteLength(text), 'Content-Type': 'application/json', 'Cache-Control': 'no-store'}
+  res.end text
+
+# Only read-only requests may borrow the receiver's idle connection.
+# A restart can replace the socket while an old process is still draining.
+# Check the path each time, and discard the old connection before reuse.
+receiverReads = (socket) ->
+  pool = make http.Agent {keepAlive: yes, maxFreeSockets: 1, timeout: 3500}
+  previous = nothing
+  connection = ->
+    current = fs.statSync socket
+    if previous and (previous.ino isnt current.ino or previous.dev isnt current.dev)
+      pool.destroy()
+    previous = current
+    pool
+  {connection, close: -> pool.destroy()}
+
+# Accept only length-delimited POST bodies and admit one upload at a time.
+# Recheck the credential after reading so revocation applies mid-transfer.
+agent = (root, socket) ->
+  grants = access root
+  busy = no
+  reads = receiverReads socket
+  key = fs.readFileSync join(root, 'host.key')
+  cert = fs.readFileSync join(root, 'host.crt')
+  server = https.createServer {key, cert, minVersion: 'TLSv1.3'}, (req, res) ->
+    token = req.headers.authorization?.match(/^Bearer ([0-9a-f]{64})$/)?[1]
+    pairing = req.url is '/pair'
+    length = Number req.headers['content-length']
+    unless req.method is 'POST' and length >= 0 and length <= 67108864
+      return respond res, 400, error: 'Expected a bounded POST'
+    if pairing and not (length is 64 and token and grants.waiting(token))
+      return respond res, 403, error: 'Invitation expired or already used'
+    unless token and (pairing or grants.permits token)
+      return respond res, 403, error: 'Access denied'
+    if busy
+      return respond res, 409, error: 'Agent busy'
+    busy = yes
+    attempt
+      body = waitForIt readBody req
+      if pairing
+        hash = body.toString()
+        unless /^[0-9a-f]{64}$/.test(hash) and grants.claim(token, hash)
+          return respond res, 403, error: 'Invitation expired or already used'
+        return respond res, 200, paired: yes
+      unless grants.permits token
+        return respond res, 403, error: 'Access revoked'
+      link = {socketPath: socket}
+      link.agent = reads.connection() if req.url in ['/preflight', '/status', '/report', '/releases']
+      reply = waitForIt send http, link, req.url, body
+      respond res, reply.statusCode, JSON.parse (waitForIt readBody reply).toString()
+    onFail
+      respond res, 503, error: 'Transfer incomplete or receiver unavailable. Inspect status before retrying'
+    regardless
+      busy = no
+    return
+  server.once 'close', ->
+    reads.close()
+    grants.close()
+  server
+
+share {access, agent, remote, enroll, exchange, respond, readBody}

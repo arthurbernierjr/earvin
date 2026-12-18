@@ -1,0 +1,16 @@
+# The accounts controller delegates registration and credential checks to
+# Wardell's Account model. A unique normalized email lets the database
+# resolve competing signups. Wardell handles password hashing and checks.
+# app.mamba binds this model to the bearer verifier so order handlers can
+# identify the customer by the account ID in the verified token.
+grab {Account} from '@codecomeup/wardell'
+
+# Associate customer credentials with their own order history.
+blueprint User inheritsFrom Account
+  @text 'name', trim: yes, min: 1, max: 100
+  @email 'email', normalize: yes, unique: yes
+  @password 'password'
+  @hasMany 'orders'
+  @timestamps()
+
+share User

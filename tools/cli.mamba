@@ -1,0 +1,14 @@
+# Run as the last step of the root build after the CLI compiler emits
+# dist/cli/earvin.js. Resolve the file relative to this tool so running it
+# from another directory still fixes the binary named in package.json.
+# Preserve an existing interpreter line on repeat runs. Always restore the
+# executable mode (493 decimal is 0755) before packing the distribution.
+#
+# Make the compiled CLI executable for npm consumers with no global compiler.
+grab {readFileSync, writeFileSync, chmodSync} from 'node:fs'
+grab {join} from 'node:path'
+file = join __dirname, '../dist/cli/earvin.js'
+source = readFileSync file, 'utf8'
+unless source.startsWith '#!'
+  writeFileSync file, "#!/usr/bin/env node\n#{source}"
+chmodSync file, 493

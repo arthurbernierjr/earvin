@@ -1,0 +1,56 @@
+# The report command takes a stable view of both traffic slots and the recent
+# journal, then samples liveness and readiness concurrently for an active app.
+# Each probe needs the expected generation, digest and live worker identity.
+# An unready result still has a matching live probe. An unverified result
+# lacks that evidence. Only two passes populate serving. Reading this report
+# leaves the coordinator's recovery decision to the caller.
+#
+# Answer "what can serve now?" independently of the activation journal.
+# Never print an unverified listener's headers, body or private worker data.
+grab {observe} from './nginx'
+grab {matches} from './recovery'
+
+# Return only the identity of a signed release. Exclude environment
+# versions, socket addresses, signing material and approval tokens.
+identity = (slot) ->
+  return nothing unless slot
+  {digest, fingerprint, metadata} = slot
+  {digest, fingerprint, application: metadata.application, revision: metadata.commit}
+
+# Both requests use fresh sockets. Each positive sample must belong to
+# the same owned process and generation, even after a rollback to old bytes.
+sample = (origin, name, current) ->
+  start = performance.now()
+  seen = waitForIt observe origin, name
+  passed = matches current, seen
+  {passed, elapsedMs: Math.round((performance.now() - start) * 100) / 100}
+
+# Keep the last activation visible while idle. Never infer a live target
+# from it. During recovery neither slot is authoritative until reconciled.
+report = (origin, state, current, pending, history) ->
+  health = state
+  live = nothing
+  ready = nothing
+  serving = nothing
+  if state is 'active'
+    probes = [sample(origin, 'live', current), sample(origin, 'ready', current)]
+    [live, ready] = waitForIt Promise.all probes
+    if live.passed and ready.passed
+      health = 'healthy'
+      serving = current.digest
+    otherwise
+      health = if live.passed then 'unready' otherwise 'unverified'
+  # Give the operator a next check without exposing any approval credential.
+  guidance =
+    idle: 'No active listener. Check retained releases before staging or resuming.'
+    healthy: 'Both probes matched the active generation. Review recent transitions for failed deployments.'
+    unready: 'The app is live. Check database availability and dependency health before switching.'
+    unverified: 'Check the worker and proxy identity. No healthy generation could be confirmed.'
+    reconciling: 'Inspect both slots and recent application writes before reconciling the switch.'
+  generation = current?.generation orElse nothing
+  measuredAt = make Date().toISOString()
+  expected = identity current
+  staged = identity pending
+  {measuredAt, state, health, live, ready, serving, expected, generation, staged, history, guidance: guidance[health]}
+
+share {report}

@@ -1,0 +1,18 @@
+{
+  "name": "kofu-todos",
+  "private": true,
+  "engines": { "node": "24.x" },
+  "dependencies": {
+    "@codecomeup/kofu": "2.0.4",
+    "@codecomeup/wardell": "2.0.4",
+    "mambascript": "2.0.4",
+    "pg": "8.23.1"
+  },
+  "scripts": {
+    "build": "mamba --strict build.mamba",
+    "test": "mamba --strict tests/actions.mamba",
+    "start": "wardell start --app app.mamba",
+    "seed": "wardell seed --app app.mamba",
+    "smoke": "mamba --strict deploy/smoke.mamba"
+  }
+}

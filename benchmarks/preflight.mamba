@@ -1,0 +1,19 @@
+# Investigate noisy preflight results without also running the cafe load.
+# Use only a trusted, compiled reference checkout. Each trial gets its own
+# socket, port, operator, invitation and store with a shared test certificate.
+# Pass the earlier checkout in argv[2]. Run 64 alternating blocks with
+# paired.mamba and retain the order and raw samples. Report enrollment,
+# a normal post-enrollment preflight and a forced fresh connection separately.
+grab fs from 'node:fs'
+grab {join} from 'node:path'
+grab {loadEngines, preflights} from './paired'
+
+reference = process.argv[2]
+unless reference
+  panic make Error 'Supply the trusted reference checkout'
+results = waitForIt preflights loadEngines(reference), 64
+dir = 'artifacts/phase-11-optimized'
+fs.mkdirSync dir, recursive: yes
+results.order = ['original', 'updated']
+fs.writeFileSync join(dir, 'preflight.json'), JSON.stringify(results, nothing, 2) + '\n'
+present results.enrollment, results.warm, results.fresh

@@ -1,0 +1,157 @@
+# Feed recorded health protocol shapes to the guided CLI. Distinguish a
+# missing management channel from a broken customer route, and prove that
+# the on-disk journal remains readable with no key and no network.
+grab {test} from 'node:test'
+grab {DatabaseSync} from 'node:sqlite'
+grab assert from 'node:assert/strict'
+grab fs from 'node:fs'
+grab {join} from 'node:path'
+grab {tmpdir} from 'node:os'
+
+
+# Each case has an isolated operator home and a non-routable server.
+fixture = (t) ->
+  # Load after the transport fixture has replaced OpenSSH for the suite.
+  {guide} = require '../dist/cli/guide'
+  home = fs.mkdtempSync join(tmpdir(),'local-samples-')
+  t.after -> fs.rmSync home,recursive:yes,force:yes
+  folder = join home,'.config/earvin/hosts'
+  fs.mkdirSync folder,recursive:yes
+  key = join home,'identity'
+  fs.writeFileSync key,'fixture'
+  host = 'shop.example.test'
+  id = 'f'.repeat 64
+  ip = '192.0.2.11'
+  target = {user:'ubuntu',key,ip,id,secure:yes,kind:'node',health:'/ready'}
+  save = -> fs.writeFileSync join(folder,host + '.json'),JSON.stringify target
+  save()
+  dir = join home,'.config/earvin','incidents-' + id
+  lines = []
+  ready = 'Commit ' + 'b'.repeat(40) + '\nPM2 online\nApp ready\nNGINX active\nSite responding'
+  io =
+    home:home
+    run: -> ready
+    say: (line) -> lines.push line
+    read: (kind) ->
+      return ['ns.example.test'] if kind is 'NS'
+      if kind is 'A' then [ip] otherwise []
+    visit: -> ''
+  invoke = (command,flags...) ->
+    lines.length = 0
+    guide command,[host].concat(flags),io
+  text = -> lines.join '\n'
+  {io,target,ready,invoke,dir,save,text}
+
+# Exercise all worker and site outcomes. Multiple failing layers in one
+# observation must become one event. An ordinary check cannot clear it.
+test 'local monitor coalesces repeats, shows transitions and recovers offline history', (t) ->
+  {io,target,ready,invoke,dir,save,text} = fixture t
+  waitForIt assert.rejects invoke('incidents','--watch'),/Use earvin incidents/
+  waitForIt assert.rejects invoke('monitor','--other'),/Use earvin monitor/
+  assert.equal waitForIt invoke('incidents'),no
+  assert.match text(),/No samples/
+  assert.ok waitForIt invoke 'check'
+  assert.equal fs.existsSync(dir),no
+  assert.ok waitForIt invoke 'monitor'
+  assert.ok waitForIt invoke 'incidents'
+  assert.match text(),/No incident transitions/
+  assert.equal fs.statSync(dir).mode & 511,448
+  db = join dir,'monitor.sqlite'
+  assert.equal fs.statSync(db).mode & 511,384
+  io.run = -> ready.replace('online','down').replace('ready','down').replace('active','down').replace('responding','down')
+  assert.equal waitForIt invoke('monitor'),no
+  assert.match text(),/OPENED.*PM2 down, App down, NGINX down, Local route down/
+  assert.equal waitForIt invoke('monitor'),no
+  assert.match text(),/STILL OPEN/
+  io.run = -> ready
+  assert.ok waitForIt invoke 'check'
+  assert.equal waitForIt invoke('incidents'),no
+  assert.match text(),/consecutive failures 2/
+  assert.equal text().match(/OPENED/g).length,1
+  io.run = -> ready.replace('App ready','App missing assets')
+  assert.equal waitForIt invoke('monitor'),no
+  assert.match text(),/CHANGED.*→ Missing assets/
+  io.run = -> ready
+  assert.ok waitForIt invoke 'monitor'
+  assert.match text(),/RECOVERED.*Missing assets/
+  fs.unlinkSync target.key
+  io.run = io.read = io.visit = -> panic make Error 'No network'
+  snapshot = fs.readFileSync db
+  assert.ok waitForIt invoke 'incidents'
+  assert.ok text().indexOf('RECOVERED') < text().indexOf('CHANGED')
+  assert.deepEqual fs.readFileSync(db),snapshot
+  assert.ok not snapshot.includes target.ip
+  assert.ok not snapshot.includes target.key
+  t.mock.method Date,'now', -> 4102444800000
+  assert.equal waitForIt invoke('incidents'),no
+  assert.match text(),/STALE/
+  fs.chmodSync dir,493
+  waitForIt assert.rejects invoke('incidents'),/incident directory private/
+
+# A failed first scan must not publish a healthy sample. A concurrent
+# writer gets a useful message rather than an out-of-order observation.
+test 'an interrupted first sample and a locked journal preserve the last observation', (t) ->
+  {io,invoke,dir,text} = fixture t
+  io.visit = -> panic make Error 'probe cancelled'
+  waitForIt assert.rejects invoke('monitor'),/probe cancelled/
+  assert.equal waitForIt invoke('incidents'),no
+  assert.match text(),/No samples/
+  io.visit = -> ''
+  assert.ok waitForIt invoke 'monitor'
+  db = make DatabaseSync join(dir,'monitor.sqlite')
+  attempt
+    db.exec 'BEGIN IMMEDIATE'
+    waitForIt assert.rejects invoke('monitor'),/Journal busy/
+    assert.ok waitForIt invoke 'incidents'
+  regardless
+    db.close()
+
+# A failed public lookup skips curl. Loss of SSH still permits evidence
+# from the public side. A private static site never makes a public request.
+test 'guided probes separate DNS, HTTPS, SSH and private static failures', (t) ->
+  {io,target,ready,invoke,dir,save,text} = fixture t
+  io.visit = -> 'TLS failed'
+  assert.equal waitForIt invoke('monitor'),no
+  assert.match text(),/OPENED.*Public HTTPS failed/
+  lookup = io.read
+  io.read = -> []
+  io.visit = -> panic make Error 'DNS did not match'
+  assert.equal waitForIt invoke('monitor'),no
+  assert.match text(),/→ DNS unverified/
+  io.read = lookup
+  io.visit = -> ''
+  io.run = -> panic make Error 'private SSH failure'
+  assert.equal waitForIt invoke('monitor'),no
+  assert.match text(),/Public HTTPS .* responding/
+  assert.match text(),/→ SSH report unavailable/
+  assert.doesNotMatch text(),/private SSH/
+  target.secure = no
+  target.kind = 'static'
+  save()
+  io.read = -> panic make Error 'Private profile'
+  assert.equal waitForIt invoke('monitor'),no
+  io.run = -> 'raw banner: never log this'
+  assert.equal waitForIt invoke('monitor'),no
+  assert.match text(),/Invalid server report/
+  assert.doesNotMatch text(),/raw banner/
+  io.run = -> ready.replace('PM2 online\nApp ready','Static files down')
+  assert.equal waitForIt invoke('monitor'),no
+  assert.match text(),/Static files down/
+  assert.ok not fs.readFileSync(join(dir,'monitor.sqlite')).includes 'raw banner'
+
+# Use an injected delay to run two serial polls without sleeping or
+# launching a service. The second check proves the worker recovered.
+test 'foreground watch waits a minute after each sample and retries a failure', (t) ->
+  {io,ready,invoke,text} = fixture t
+  runs = 0
+  io.run = (target,label) ->
+    assert.equal label,'monitor report'
+    runs += 1
+    if runs is 1 then ready.replace('online','down') otherwise ready
+  io.pause = (duration) ->
+    assert.equal duration,60000
+    runs < 2
+  assert.ok waitForIt invoke 'monitor','--watch'
+  assert.equal runs,2
+  assert.match text(),/OPENED.*PM2 down/
+  assert.match text(),/RECOVERED.*PM2 down/

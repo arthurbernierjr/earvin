@@ -1,0 +1,27 @@
+# One invocation checks the edge inventory. Keep monitor.sqlite and its
+# optional monitor.pulse heartbeat together in the private site directory.
+# The monitor chooses a quick or full walk from the last saved observations.
+# A nonzero exit can mean a site needs attention even if the journal was saved.
+# Read the JSON in the service journal and compare domain history with a fresh
+# domain status. This unit has no issuer environment and cannot renew a leaf.
+
+[Unit]
+Description=Observe Earvin sites and record changes in local health
+After=network-online.target earvin-edge.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=earvin-edge
+Group=earvin-edge
+StateDirectory=earvin-edge
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+CapabilityBoundingSet=
+ExecStart=/usr/local/bin/node /opt/earvin/dist/cli/earvin.js domain monitor /var/lib/earvin-edge/site
+TimeoutStartSec=4min

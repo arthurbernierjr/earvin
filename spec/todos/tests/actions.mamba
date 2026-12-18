@@ -1,0 +1,186 @@
+# npm test calls the actions directly with a trusted viewer and a small
+# repository double. The remaining tests use the real Todos repository
+# with mocked Task methods so they can hold a read open, force a write
+# conflict and count query builds separately from database reads.
+# These tests exercise ownership, revision checks and cache limits without
+# starting an HTTP server or opening a database connection.
+
+grab {test} from 'node:test'
+grab assert from 'node:assert/strict'
+grab {addTodo, renameTodo, setDone, removeTodo} from '../api/todos.server'
+
+# Direct server calls take a trusted context as their second argument.
+# Function · boundary
+# Direct server calls take a trusted context as their second argument.
+# First step    calls = []
+# Example    boundary()
+boundary = ->
+  calls = []
+  # Function · record
+  # Collect the values in calls in encounter order so boundary can inspect the full sequence.
+  # In the body    revision: 1
+  # Example    record owner, title
+  record = (owner, title) ->
+    calls.push {owner, title}
+    id: 'a'
+    title: title
+    done: no
+    revision: 1
+  # Function · stale
+  # Supply the fixed value nothing to isolate the behavior of boundary from varying input.
+  # Example    stale()
+  stale = -> nothing
+  # Function · gone
+  # Supply the fixed value no to isolate the behavior of boundary from varying input.
+  # Example    gone()
+  gone = -> no
+  todos = {add: record, change: stale, remove: gone}
+  ctx = {viewerId: 'reader', todos}
+  saved = waitForIt addTodo {title: '  Read  ', owner: 'somebody else'}, ctx
+  assert.equal saved.title, 'Read'
+  assert.deepEqual calls, [{owner: 'reader', title: 'Read'}]
+
+  item = {id: '00000000-0000-4000-8000-000000000001', revision: 1}
+  # Function · blank
+  # In boundary, blank evaluates waitForIt addTodo {title: ' '}, ctx.
+  # Example    blank()
+  blank = -> waitForIt addTodo {title: '  '}, ctx
+  # Function · wrongFlag
+  # In boundary, wrongFlag evaluates waitForIt setDone {id: item.id, revision: 1, done: 'yes'}, ctx.
+  # Example    wrongFlag()
+  wrongFlag = -> waitForIt setDone {id: item.id, revision: 1, done: 'yes'}, ctx
+  # Function · badTarget
+  # In boundary, badTarget evaluates waitForIt removeTodo {id: item.id, revision: 0}, ctx.
+  # Example    badTarget()
+  badTarget = -> waitForIt removeTodo {id: item.id, revision: 0}, ctx
+  # Function · staleRename
+  # In boundary, staleRename evaluates waitForIt renameTodo {id: item.id, revision: 1, title: 'Write'},
+  # ctx.
+  # Example    staleRename()
+  staleRename = -> waitForIt renameTodo {id: item.id, revision: 1, title: 'Write'}, ctx
+  # Function · staleDelete
+  # In boundary, staleDelete evaluates waitForIt removeTodo item, ctx.
+  # Example    staleDelete()
+  staleDelete = -> waitForIt removeTodo item, ctx
+  waitForIt assert.rejects blank, {status: 400}
+  waitForIt assert.rejects wrongFlag, {status: 400}
+  waitForIt assert.rejects badTarget, {status: 400}
+  waitForIt assert.rejects staleRename, {status: 409}
+  waitForIt assert.rejects staleDelete, {status: 409}
+  assert.equal calls.length, 1
+
+# Test · Trusted owner, validation and conflict responses
+# Run boundary with the test runner. Direct server calls take a trusted context as their second
+# argument.
+# Example    mamba --strict tests/actions.mamba
+test 'Trusted owner, validation and conflict responses', boundary
+
+# Keep simultaneous list calls separate across viewers and applications.
+# Make one query finish after a newer one to catch stale in-flight reuse.
+grab Task from '../models/Task.mamba'
+grab Todos from '../models/Todos.mamba'
+
+test 'only the same viewer in the same application can share a pending list', (t) ->
+  first = Promise.withResolvers()
+  started = Promise.withResolvers()
+  calls = []
+  item = (who, version) -> {title:who,taskId:'abc',done:no,__v:version,owner:who}
+  t.mock.method Task, 'where', ({owner}) ->
+    select: (keys...) ->
+      assert.deepEqual keys, ['taskId','title','done','__v']
+      latest: (order...) ->
+        assert.deepEqual order, ['createdAt','taskId']
+        calls.push owner
+        if calls.length is 1
+          started.resolve()
+          return first.promise
+        panic make Error 'Read failed' if owner is 'offline'
+        [item(owner, 1)]
+  board = make Todos {}
+  separate = make Todos {}
+  a = board.list 'ann'
+  b = board.list 'ann'
+  bob = board.list 'bob'
+  same = separate.list 'ann'
+  waitForIt started.promise
+  assert.equal (waitForIt bob)[0].title, 'bob'
+  assert.equal (waitForIt same)[0].revision, 2
+  assert.deepEqual calls, ['ann','bob','ann']
+  assert.equal (waitForIt board.list 'ann')[0].revision, 2
+  first.resolve [item('ann',0)]
+  left = waitForIt a
+  left[0].title = 'changed'
+  assert.deepEqual waitForIt b, [{id:'abc',title:'ann',done:no,revision:1}]
+  waitForIt assert.rejects board.list('offline'), /Read failed/
+  assert.equal board.pending.size, 0
+
+# A fast follow-up must still lose when another worker has edited the
+# task. A failed write must not return a stale result or retry by itself.
+test 'recent revisions are bounded and never authorize an edit', (t) ->
+  board = make Todos {}
+  reads = []
+  t.mock.method Task, 'findOne', (guard) ->
+    reads.push guard
+    nothing
+  t.mock.method Task, 'revise', (row, apply, options) ->
+    assert.deepEqual options.guard, {owner:'ann', taskId:'65', title:'Saved', done:no}
+    assert.equal apply(Object.assign({},row)).done, yes
+    panic Object.assign(make Error('Conflict'), {status:409})
+  forEvery n in [1..65]
+    last = board.remember {taskId:String(n), owner:'ann', title:'Saved', done:no, __v:2}
+  assert.equal board.recent.size, 64
+  assert.equal board.recent.has('1'), no
+  assert.equal waitForIt board.change('bob',last,{done:yes}), nothing
+  assert.equal waitForIt board.change('ann',last,{done:yes}), nothing
+  assert.deepEqual reads, [{owner:'bob',taskId:'65'}]
+  assert.equal board.recent.has('65'), no
+  assert.equal waitForIt board.change('ann',last,{done:yes}), nothing
+  assert.deepEqual reads[1], {owner:'ann',taskId:'65'}
+
+# Both editors read the same revision. Delay the conflict so it arrives
+# after the winner. The next edit must still have its updated hint and
+# must carry the winner's previous values to Wardell for verification.
+test 'overlapping guarded edits share a hint without sharing a result', (t) ->
+  board = make Todos {}
+  row = {taskId:'race',owner:'ann',title:'Start',done:no,__v:0}
+  before = board.remember row
+  conflict = Promise.withResolvers()
+  writes = 0
+  t.mock.method Task,'findOne', -> assert.fail 'Unexpected lookup'
+  t.mock.method Task,'revise',(source,edit,{guard}) ->
+    writes += 1
+    assert.deepEqual guard,{owner:'ann',taskId:'race',title:source.title,done:source.done}
+    return conflict.promise if writes is 1
+    saved = edit Object.assign {},source
+    saved.__v += 1
+    saved
+  delayed = board.change 'ann',before,{done:yes}
+  winner = waitForIt board.change 'ann',before,{title:'Saved'}
+  conflict.reject Object.assign(make Error('Conflict'),{status:409})
+  assert.equal waitForIt delayed,nothing
+  current = waitForIt board.change 'ann',winner,{done:yes}
+  assert.deepEqual current,{id:'race',title:'Saved',done:yes,revision:3}
+  assert.equal row.title,'Start'
+  assert.equal writes,3
+
+# A different worker may change a row without invalidating this process.
+# Reuse the predicate and projection while fetching every new revision.
+test 'List plans are bounded, viewer scoped and never hold results', (t) ->
+  builds = reads = 0
+  t.mock.method Task,'where',({owner}) ->
+    builds += 1
+    select: ->
+      latest: ->
+        reads += 1
+        [{taskId:'a',title:owner,done:no,__v:reads}]
+  board = make Todos {}
+  assert.equal (waitForIt board.list 'ann')[0].revision,2
+  assert.equal (waitForIt board.list 'ann')[0].revision,3
+  assert.equal builds,1
+  forEvery n in [1..64]
+    viewer = 'person-' + n
+    assert.equal (waitForIt board.list viewer)[0].title,viewer
+  assert.equal board.plans.size,64
+  assert.equal board.plans.has('ann'),no
+  assert.equal (waitForIt board.list 'ann')[0].title,'ann'
+  assert.equal builds,66

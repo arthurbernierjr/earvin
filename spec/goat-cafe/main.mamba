@@ -1,0 +1,27 @@
+# Wardell loads pages from the Kofu server build. The customer's bearer
+# token lives in browser storage, so even a direct link to a paid receipt
+# gets only a pending message here. The guest home page can render Auth in
+# full. client.mamba starts the authenticated routes once it can read the
+# token and obtain the customer's own cart or history through the API.
+grab {serve} from '@codecomeup/kofu/server'
+grab {route} from '@codecomeup/kofu/router'
+grab {Komponent} from '@codecomeup/kofu/core'
+grab {p} from '@codecomeup/kofu/view'
+grab {Shell} from './app/kofu/routes'
+grab {Auth} from './app/kofu/Auth'
+
+# Render an interim view until the browser supplies its stored credentials.
+blueprint Pending inheritsFrom Komponent
+  # Keep private cart data out of the anonymous HTML response.
+  present: -> p 'Checking your session…'
+routes = [
+  route '/', Shell, [
+    route '', Auth
+    route 'orders', Pending
+    route 'orders/new', Pending
+    route 'orders/:id', Pending
+  ]
+]
+# Supply Wardell's request context to the public server route tree.
+pages = (context) -> serve {routes, context}
+share {pages}

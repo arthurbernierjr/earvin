@@ -1,0 +1,197 @@
+# Exercise the private journal with deterministic clocks, failure sequences,
+# a concurrent writer and the actual installed command's offline resolver.
+# A two-host scan changes symptoms one sample at a time so the tests can
+# distinguish an open incident, a changed diagnosis and a verified recovery.
+# Reopen SQLite between checks to inspect retention, stale observations and
+# atomic updates. The final CLI case separates recording from reading history.
+grab {DatabaseSync} from 'node:sqlite'
+grab {test} from 'node:test'
+grab assert from 'node:assert/strict'
+grab fs from 'node:fs'
+grab {join} from 'node:path'
+grab {tmpdir} from 'node:os'
+grab {spawnSync} from 'node:child_process'
+grab {monitor,history} from '../dist/engine/monitor'
+grab {operate} from '../dist/engine/domain'
+grab {render} from '../dist/engine/dashboard'
+
+# Only the host and enumerated symptoms should survive recording.
+setup = (t) ->
+  dir = fs.mkdtempSync join(tmpdir(),'earvin-monitor-')
+  t.after -> fs.rmSync dir,recursive:yes,force:yes
+  cafe = {host:'cafe.earvin.test',token:'private-value'}
+  todo = {host:'todo.earvin.test'}
+  sites = [cafe,todo]
+  scan = (quick) ->
+    mode = if quick then 'quick' otherwise 'full'
+    healthy = sites.filter((row) -> not row.dns and not row.routes and not row.application).length
+    {mode,sites,healthy,ok:healthy is sites.length}
+  tick = (ms) -> monitor dir,sites,ms,scan
+  read = (ms) -> history dir,sites,ms
+  {dir,cafe,todo,sites,tick,read,file:join(dir,'monitor.sqlite')}
+
+# A failing first check must open an incident. Suppress duplicate symptoms,
+# preserve the original start time and require full verification for recovery.
+test 'monitor persists distinct transitions across processes and isolates siblings', (t) ->
+  {dir,cafe,todo,sites,tick,read,file} = setup t
+  assert.throws (-> read 0), /Run domain monitor/
+  assert.equal fs.existsSync(file),no
+  todo.routes = 'failed'
+  first = waitForIt tick 100
+  assert.equal first.mode,'full'
+  assert.equal first.changes.length,1
+  assert.equal first.changes[0].event.kind,'opened'
+  assert.equal fs.statSync(file).mode & 511,384
+  assert.deepEqual (waitForIt tick 200).changes,[]
+  assert.equal read(200).sites[0].at,make Date(200).toISOString()
+  todo.application = 'unverified'
+  changed = waitForIt tick 300
+  assert.equal changed.mode,'full'
+  assert.equal changed.changes[0].event.kind,'changed'
+  assert.deepEqual changed.changes[0].event.before,['Route check failed']
+  active = read 400
+  assert.equal active.healthy,1
+  assert.equal active.sites[1].state,'open'
+  assert.equal active.sites[1].checks,3
+  assert.match render(active),/Failed checks · 3 since/
+  assert.match render(active),/No transitions/
+  thanos todo.routes
+  thanos todo.application
+  restored = waitForIt tick 500
+  assert.equal restored.mode,'full'
+  event = restored.changes[0].event
+  assert.equal event.kind,'recovered'
+  assert.equal event.since,first.at
+  brief = waitForIt tick 600
+  assert.equal brief.mode,'quick'
+  cafe.dns = 'failed'
+  assert.equal (waitForIt tick 700).changes[0].event.mode,'quick'
+  assert.equal (waitForIt tick 800).mode,'full'
+  log = read 900
+  assert.deepEqual log.sites[1].events.map((row) -> row.kind),['recovered','changed','opened']
+  assert.doesNotMatch JSON.stringify(log) + render(log) + fs.readFileSync(file,'utf8'),/private-value|<script/
+  assert.match render(log),/Resolved · App unverified, Route check failed/
+  assert.match render(log),/Route check failed → App unverified/
+
+# Reopen the journal between calls. A pulse is valid only for the exact
+# baseline that produced it. A crash before rename must leave the old time.
+test 'Healthy samples use a private atomic heartbeat and cannot mask incidents', (t) ->
+  {dir,read,tick,todo,file} = setup t
+  waitForIt tick 10
+  pulse = join dir,'monitor.pulse'
+  waitForIt tick 20
+  assert.equal fs.statSync(pulse).mode & 511,384
+  assert.equal read(20).sites[0].mode,'quick'
+  assert.equal read(20).sites[1].at,make Date(20).toISOString()
+  db = make DatabaseSync file
+  assert.equal db.prepare('SELECT max(observed) AS value FROM latest').get().value,10
+  db.close()
+  fs.writeFileSync pulse + '.next','interrupted'
+  assert.equal read(30).sites[0].at,make Date(20).toISOString()
+  waitForIt tick 40
+  assert.equal read(40).sites[0].at,make Date(40).toISOString()
+  bytes = fs.readFileSync pulse,'utf8'
+  forEvery time in ['1','9999999999999999','NaN']
+    fs.writeFileSync pulse,bytes.split(' ')[0] + ' ' + time
+    assert.equal read(41).sites[0].at,make Date(10).toISOString()
+  fs.writeFileSync pulse,bytes
+  fs.chmodSync pulse,420
+  assert.throws (-> read 42),/private monitor heartbeat/
+  fs.chmodSync pulse,384
+  todo.dns = 'failed'
+  waitForIt tick 50
+  assert.equal read(51).sites[1].state,'open'
+  assert.equal read(51).sites[1].at,make Date(50).toISOString()
+  fs.unlinkSync pulse
+  fs.symlinkSync file,pulse
+  waitForIt assert.rejects tick(60),/private monitor heartbeat/
+
+# The old journal has observations but no baseline row. Upgrade in a
+# normal SQLite commit before a quick check can publish a heartbeat.
+test 'An existing Phase 15 journal upgrades without losing history', (t) ->
+  {file,tick,read} = setup t
+  waitForIt tick 1
+  db = make DatabaseSync file
+  db.exec 'DROP TABLE baseline'
+  db.close()
+  assert.equal read(1).healthy,2
+  waitForIt tick 2
+  assert.equal read(2).sites[0].at,make Date(2).toISOString()
+  # A stray heartbeat cannot confer freshness if its baseline is lost.
+  waitForIt tick 3
+  db = make DatabaseSync file
+  db.exec 'DELETE FROM baseline'
+  db.close()
+  assert.equal read(3).sites[0].at,make Date(2).toISOString()
+  waitForIt tick 4
+  assert.equal read(4).sites[0].at,make Date(4).toISOString()
+
+# Fast samples cannot defer periodic full checks or mask a stopped timer.
+test 'full checks resume at the deadline and after missed samples or a clock change', (t) ->
+  {tick,read} = setup t
+  assert.equal (waitForIt tick 0).mode,'full'
+  forEvery ms in [240000,480000,720000,899999]
+    assert.equal (waitForIt tick ms).mode,'quick'
+  assert.equal (waitForIt tick 900000).mode,'full'
+  assert.ok read(1199999).ok
+  assert.equal read(1200000).sites[0].state,'stale'
+  assert.equal (waitForIt tick 1200000).mode,'full'
+  assert.equal read(100).ok,no
+  assert.equal (waitForIt tick 100).mode,'full'
+
+# A broken check must never publish half an inventory. Readers see the
+# previous committed sample and an overlapping writer cannot overtake it.
+test 'inventory changes, retention, writer exclusion and transaction rollback', (t) ->
+  {dir,sites,todo,cafe,tick,read} = setup t
+  forEvery n in [1..70]
+    todo.routes = if n % 2 then 'failed' otherwise nothing
+    waitForIt tick n
+  prior = read 71
+  assert.equal prior.sites[1].events.length,64
+  assert.equal prior.sites[1].events.at(-1).at,make Date(7).toISOString()
+  overlap = ->
+    assert.deepEqual read(71),prior
+    waitForIt assert.rejects tick(72),/locked/
+    {sites:[{host:cafe.host,dns:'failed'},nothing]}
+  waitForIt assert.rejects monitor(dir,sites,71,overlap),/null/
+  assert.deepEqual read(71),prior
+  sites.pop()
+  waitForIt tick 80
+  sites.push todo
+  unknown = read 81
+  assert.equal unknown.sites[1].state,'unobserved'
+  assert.match render(unknown),/No observations yet/
+  assert.equal (waitForIt tick 82).mode,'full'
+  assert.deepEqual read(83).sites[1].events,[]
+
+# Links and loose permissions are never accepted as monitoring state.
+test 'history rejects untrusted storage and partial inventory writes', (t) ->
+  {dir,tick,file,read} = setup t
+  waitForIt assert.rejects operate(['monitor',dir,'cafe.earvin.test']),/entire inventory/
+  fs.symlinkSync join(dir,'absent'),file
+  waitForIt assert.rejects tick(0),/private monitor/
+  fs.unlinkSync file
+  waitForIt tick 1
+  fs.linkSync file,join(dir,'copy')
+  assert.throws (-> read 1),/private monitor/
+  fs.unlinkSync join(dir,'copy')
+  fs.chmodSync file,420
+  assert.throws (-> read 1),/private monitor/
+
+# The CLI records a real unavailable edge, then can read it with no
+# resolver or application access. Ordinary status never creates history.
+test 'standalone CLI writes a single-site incident and reopens it offline', (t) ->
+  {dir} = setup t
+  root = join dir,'edge'
+  waitForIt operate ['init',root,'https://site.earvin.test','31001','127.0.0.1']
+  cli = (args) ->
+    prefix = ['-r','mambascript/register','-r',join(__dirname,'offline.mamba'),join(__dirname,'../dist/cli/earvin.js'),'domain']
+    result = spawnSync process.execPath,prefix.concat(args),{encoding:'utf8',timeout:10000}
+    assert.equal result.status,1,result.stderr
+    result.stdout
+  cli ['status',root]
+  assert.equal fs.existsSync(join(root,'monitor.sqlite')),no
+  assert.equal JSON.parse(cli(['monitor',root])).changes[0].event.kind,'opened'
+  assert.deepEqual JSON.parse(cli(['monitor',root])).changes,[]
+  assert.equal JSON.parse(cli(['history',root])).sites[0].checks,2
+  assert.match cli(['history',root,'--html']),/Incident history/

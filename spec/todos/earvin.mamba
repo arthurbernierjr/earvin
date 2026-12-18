@@ -1,0 +1,41 @@
+# Earvin reads this deployment plan as data. The three page probes cover
+# direct visits to each filter. Keep the session and five action paths in
+# sync with app.mamba and the exports in api/todos.server.mamba.
+# The test origin is a placeholder. Supply values for the named secrets
+# separately so both releases can recognize the same viewers during rollout.
+tasks =
+  name: 'kofu-todos'
+  runtime: 'node@24'
+  build:
+    install: 'npm ci'
+    compile: 'npm run build'
+    test: 'npm test'
+    package: 'wardell-kofu'
+  service:
+    start: 'npm start'
+    port: 'auto'
+    live: '/_wardell/live'
+    ready: '/_wardell/ready'
+    smoke: 'npm run smoke'
+  routes:
+    pages: ['/', '/tasks/active', '/tasks/done']
+    guarded: []
+    endpoints: ['/_kofu/session', '/_kofu/actions/todos.listTodos', '/_kofu/actions/todos.addTodo', '/_kofu/actions/todos.renameTodo', '/_kofu/actions/todos.setDone', '/_kofu/actions/todos.removeTodo']
+  production:
+    server: 'todos-01'
+    origin: 'https://todos.earvin.test'
+    branch: 'main'
+    approval: 'manual'
+    environment:
+      NODE_ENV: 'production'
+      WARDELL_KOFU: 'yes'
+    secrets: ['POSTGRES_URI', 'SECRET', 'KOFU_SESSION_KEY']
+  rollout:
+    strategy: 'blue-green'
+    consecutivePasses: 3
+    deadlineSeconds: 45
+    drainSeconds: 30
+    keepReleases: 5
+    schema: 'todos-v1'
+
+share tasks

@@ -1,0 +1,34 @@
+# Call advance when a release crosses one of the declared state boundaries.
+# It checks the transition and the caller's hexadecimal fingerprint, then
+# returns a fresh state pair. A terminal release has no outgoing edges.
+# The table describes permitted transitions only. The traffic coordinator
+# performs the actual readiness checks, collects approval and journals the
+# switch, including recovery checkpoints with their own phase names.
+#
+# Local promotion advances only after the new target is observed and
+# the retiring NGINX worker has finished handling its connections.
+edges =
+  planned: ['building', 'cancelled']
+  building: ['verified', 'rejected']
+  verified: ['staging', 'rejected']
+  staging: ['ready', 'rejected']
+  ready: ['approved', 'rejected', 'cancelled']
+  approved: ['switching', 'cancelled']
+  switching: ['checking', 'reconciling']
+  checking: ['draining', 'reconciling']
+  draining: ['active', 'reconciling']
+  active: ['retained', 'reconciling']
+  reconciling: ['checking', 'rejected', 'draining']
+  retained: []
+  rejected: []
+  cancelled: []
+
+# Approval is for one digest. A new configuration cannot reuse it.
+advance = (release, next, fingerprint) ->
+  unless Object.hasOwn(edges, release.state) and next in edges[release.state]
+    panic make Error 'Invalid release transition'
+  unless /^[0-9a-f]{64}$/.test(fingerprint) and fingerprint is release.fingerprint
+    panic make Error 'Release fingerprint changed'
+  state: next, fingerprint: fingerprint
+
+share {advance}

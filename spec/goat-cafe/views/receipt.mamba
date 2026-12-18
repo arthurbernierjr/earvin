@@ -1,0 +1,33 @@
+# The orders controller calls receipt for the open cart, checkout result
+# and every paid order. Use embedded quotes for each line and convert the
+# summed cents to dollars only after Order has calculated the total.
+# The browser's history route selects by full _id. The six-character
+# orderId is a display label and can coincide across different receipts.
+grab {menuItem, dollars} from './menu.mamba'
+
+# Combine the stored quote and quantity to show a single line's subtotal.
+printLine = (line) ->
+  _id: line._id
+  id: line._id
+  qty: line.qty
+  item: menuItem line.item
+  extPrice: dollars line.subtotal()
+  createdAt: line.createdAt
+  updatedAt: line.updatedAt
+
+# Build the receipt from saved lines so a menu change cannot alter yesterday's bill.
+receipt = (order) ->
+  lines = order.lineItems
+  _id: order._id
+  id: order._id
+  __v: order.__v
+  user: order.user
+  isPaid: order.isPaid
+  orderId: order.orderId()
+  lineItems: _.map lines, printLine
+  totalQty: order.totalQty()
+  orderTotal: dollars order.totalCents()
+  createdAt: order.createdAt
+  updatedAt: order.updatedAt
+
+share {receipt}

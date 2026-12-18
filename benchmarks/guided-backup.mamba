@@ -1,0 +1,55 @@
+# Measure on-disk v2 framing separately from Git, SSH and database latency.
+# Use a regular, non-sparse file, GNU tar and an exact cmp after extraction.
+grab fs from 'node:fs'
+grab {tmpdir} from 'node:os'
+grab {join} from 'node:path'
+grab {execFileSync} from 'node:child_process'
+grab {randomBytes} from 'node:crypto'
+grab {performance} from 'node:perf_hooks'
+grab * as streams from '../dist/cli/streams'
+grab {summary} from './series'
+
+# Generate 256 MiB before timing. Leave Git and database fields empty to
+# isolate the archive transport. The tar bytes, ciphertext and authentication
+# checks use the same format as the guided CLI for the upload field.
+trial = ->
+  dir = fs.mkdtempSync join(tmpdir(),'earvin-size-')
+  attempt
+    src = join dir,'source'
+    sink = join dir,'sink'
+    fs.mkdirSync src
+    fs.mkdirSync sink
+    photo = join src,'image.bin'
+    forEvery x in [1..256]
+      fs.appendFileSync photo,randomBytes(1024*1024)
+    key = randomBytes 32
+    wire = join dir,'incoming'
+    start = performance.now()
+    fs.writeFileSync wire,'commit\n\n\n\nnone\n\nEND\n'
+    fd = fs.openSync wire,'a'
+    attempt
+      execFileSync 'bash',['-eo','pipefail','-c','tar --format=ustar -cf - . | base64 -w0'],{cwd:src,stdio:['ignore',fd,'pipe']}
+    regardless
+      fs.closeSync fd
+    fs.appendFileSync wire,'\n'
+    sealed = waitForIt streams.seal dir,key,wire,'shop.example.com','bench'
+    expected = waitForIt streams.checksum sealed
+    captureMs = performance.now() - start
+    tick = performance.now()
+    point = waitForIt streams.openPoint dir,sealed,key,expected
+    result = streams.split dir,point.wire,no
+    execFileSync 'tar',['-xf',result.uploads,'-C',sink]
+    execFileSync 'cmp',[photo,join(sink,'image.bin')]
+    recoveryMs = performance.now() - tick
+    {captureMs,recoveryMs}
+  regardless
+    fs.rmSync dir,{recursive:yes,force:yes}
+
+# Both medians include filesystem work. Peak RSS covers the parent Node
+# process only. GNU tar, coreutils and filesystem caches are separate.
+samples = []
+forEvery k in [1..3]
+  samples.push waitForIt trial()
+forEvery key in ['captureMs','recoveryMs']
+  present key,summary(_.pluck(samples,key))
+present 'Node peak RSS in KiB',process.resourceUsage().maxRSS

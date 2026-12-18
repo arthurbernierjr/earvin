@@ -1,0 +1,328 @@
+# Exercise both services as distinct processes on loopback. The VM
+# test additionally verifies systemd isolation and real disk exhaustion.
+# Pair an operator with a temporary TLS agent and forward requests through
+# the receiver's Unix socket. Vary capacity, port ownership and grants while
+# connections are open. The final deployment restarts each service to check
+# that approval, retained releases and revocation survive process changes.
+grab {test} from 'node:test'
+grab assert from 'node:assert/strict'
+grab fs from 'node:fs'
+grab {join} from 'node:path'
+grab {tmpdir} from 'node:os'
+grab {execFileSync, spawn} from 'node:child_process'
+grab {once} from 'node:events'
+grab {buffer} from 'node:stream/consumers'
+grab {setTimeout: sleep} from 'node:timers/promises'
+grab {PassThrough} from 'node:stream'
+grab https from 'node:https'
+grab http from 'node:http'
+grab {access, agent, enroll, remote, exchange, readBody} from '../dist/engine/remote'
+grab {capacity, preflight, receiver} from '../dist/engine/receiver'
+grab {releases} from './acceptance/twins'
+grab {withStore, setup} from './acceptance/private'
+grab {choosePort} from './acceptance/runtime'
+
+cli = join __dirname, '../dist/cli/earvin.js'
+run = (args) -> JSON.parse execFileSync process.execPath, [cli].concat(args)
+certificate = (dir, name) ->
+  file = join dir, name + '.crt'
+  execFileSync 'openssl', ['req','-x509','-newkey','rsa:2048','-nodes','-days','1','-subj','/CN=127.0.0.1','-addext','subjectAltName=IP:127.0.0.1','-keyout',join(dir, name + '.key'),'-out',file], stdio: 'ignore'
+  fs.readFileSync file, 'utf8'
+listen = (server, args) ->
+  server.listen.apply server, args
+  waitForIt once server, 'listening'
+close = (server) ->
+  done = once server, 'close'
+  server.close()
+  waitForIt done
+empty = Buffer.alloc 0
+
+# A slow upload can span many packets. Never accept its partial prefix
+# as a complete command when the connection ends with an error.
+test 'receive split bytes intact and reject an interrupted transfer', ->
+  incoming = ->
+    stream = make PassThrough()
+    stream.headers = {'content-length': '4'}
+    stream
+  upload = incoming()
+  pending = readBody upload
+  upload.write Buffer.from [0, 255]
+  upload.end Buffer.from [128, 42]
+  assert.deepEqual waitForIt pending, Buffer.from [0, 255, 128, 42]
+  interrupted = incoming()
+  reading = readBody interrupted
+  interrupted.write 'a'
+  interrupted.destroy make Error 'connection lost'
+  waitForIt assert.rejects reading, /connection lost/
+
+# A successful store check must never hide low space in the extraction
+# directory. Each request observes both paths again, even after a failure.
+test 'preflight samples store and scratch capacity independently', (t) ->
+  paths = []
+  session = status: -> {state: 'reconciling'}
+  t.mock.method fs, 'statfsSync', (path) ->
+    paths.push path
+    {bavail: if paths.length is 2 then 1 otherwise 1048576, bsize: 4096}
+  waitForIt assert.rejects preflight(session, 3000, 'store'), /Insufficient/
+  waitForIt assert.rejects preflight(session, 3000, 'store'), /generation/
+  assert.deepEqual paths, ['store',tmpdir(),'store',tmpdir()]
+
+# Observe real TLS sockets. Reusing a connection must never reuse a
+# successful capacity, port, authority, certificate or permission check.
+test 'preflight shares a pinned connection but repeats the owner checks', (t) ->
+  dir = fs.mkdtempSync join(tmpdir(), 'earvin-pool-')
+  cert = certificate dir, 'host'
+  socket = join dir, 'receiver.sock'
+  port = Number waitForIt choosePort()
+  worker = waitForIt receiver port, join(dir,'store'), 'unused', {}, {}
+  waitForIt listen worker.server, [socket]
+  connections = 0
+  worker.server.on 'connection', -> connections += 1
+  endpoint = agent dir, socket
+  sockets = []
+  endpoint.on 'secureConnection', (connection) -> sockets.push connection
+  waitForIt listen endpoint, [0,'127.0.0.1']
+  grants = access dir
+  url = 'https://127.0.0.1:' + endpoint.address().port
+  file = join dir, 'invitation'
+  profile = join dir, 'operator'
+  check = -> remote profile, 'preflight', []
+  attempt
+    grants.invite url, file
+    waitForIt enroll file, profile
+    assert.equal (waitForIt check()).state, 'idle'
+    neighbor = http.createServer()
+    waitForIt listen neighbor, [port,'127.0.0.1']
+    attempt
+      waitForIt assert.rejects check(), /refused/
+    regardless
+      waitForIt close neighbor
+    assert.equal (waitForIt check()).state, 'idle'
+    assert.equal sockets.length, 1
+    assert.equal (waitForIt remote profile, 'preflight', [], yes).state, 'idle'
+    assert.equal sockets.length, 2
+    assert.equal connections, 1
+    # Replace the path while the original receiver is still listening.
+    # A borrowed connection must never return the prior receiver's answer.
+    fs.renameSync socket, socket + '.draining'
+    replacement = http.createServer (req,res) -> res.end '{"state":"replacement"}'
+    waitForIt listen replacement, [socket]
+    attempt
+      assert.equal (waitForIt check()).state, 'replacement'
+    regardless
+      waitForIt close replacement
+      fs.renameSync socket + '.draining', socket
+    assert.equal (waitForIt check()).state, 'idle'
+    assert.equal connections, 2
+    # No state-changing command should ride an idle read socket.
+    waitForIt assert.rejects remote(profile, 'discard', []), /refused/
+    assert.equal sockets.length, 3
+    assert.equal connections, 3
+    assert.equal grants.revoke().revoked, 1
+    waitForIt assert.rejects remote(profile, 'report', []), /denied/
+    waitForIt assert.rejects remote(profile, 'trace', ['first']), /denied/
+    waitForIt assert.rejects check(), /denied/
+    assert.equal sockets.length, 3
+    # Simulate a wall-clock change past the cached certificate's validity.
+    # The platform still verifies the new handshake against its real clock.
+    future = Date.now() + 172800000
+    clock = t.mock.method Date, 'now', -> future
+    attempt
+      waitForIt assert.rejects check(), /denied/
+      assert.equal sockets.length, 4
+    regardless
+      clock.mock.restore()
+    different = certificate(dir, 'other') + cert
+    waitForIt assert.rejects exchange({url, cert:different, token:'0'.repeat(64)}, '/preflight', empty), /certificate changed/
+  regardless
+    grants.close()
+    waitForIt close endpoint
+    waitForIt close worker.server
+    waitForIt worker.stop()
+    fs.rmSync dir, recursive: yes, force: yes
+
+# Pinning must reject a different leaf even with both certificates in
+# the trust store. A ticket and a paired bearer have different powers.
+test 'authenticate the host and revoke a live upload before forwarding it', (t) ->
+  dir = fs.mkdtempSync join(tmpdir(), 'earvin-auth-')
+  cert = certificate dir, 'host'
+  socketPath = join dir, 'test.sock'
+  server = agent dir, socketPath
+  grants = access dir
+  waitForIt listen server, [0, '127.0.0.1']
+  url = 'https://127.0.0.1:' + server.address().port
+  file = join dir, 'invitation'
+  profile = join dir, 'operator'
+  attempt
+    grants.invite url, file
+    {ticket} = JSON.parse fs.readFileSync file
+    attemptPair = (data) -> exchange {url, cert, token: ticket}, '/pair', data
+    waitForIt assert.rejects attemptPair(empty), /expired/
+    waitForIt assert.rejects attemptPair(Buffer.alloc 64), /expired/
+    waitForIt assert.rejects exchange({url, cert, token: ticket}, '/status', empty), /denied/
+    waitForIt assert.rejects exchange({url: 'http://localhost', cert}, '/', empty), /HTTPS/
+    other = certificate(dir, 'another') + cert
+    # Even a cold, one-shot connection must pin the exact leaf when a
+    # second certificate in the trust file would let the TLS chain pass.
+    waitForIt assert.rejects exchange({url, cert: other}, '/', empty, yes), /certificate changed/
+    waitForIt assert.rejects exchange({url, cert: other}, '/', empty), /certificate changed/
+    waitForIt assert.rejects exchange({url, cert}, '/', empty), /denied/
+    missingAuth = https.request url, {ca: cert, method: 'POST'}
+    missingAuth.end empty
+    [denied] = waitForIt once missingAuth, 'response'
+    assert.equal denied.statusCode, 403
+    denied.resume()
+    get = https.get url, ca: cert
+    [response] = waitForIt once get, 'response'
+    assert.equal response.statusCode, 400
+    response.resume()
+    assert.equal (waitForIt enroll file, profile).paired, yes
+    assert.equal fs.statSync(profile).mode & 511, 384
+    waitForIt assert.rejects enroll(file, profile), /EEXIST/
+    waitForIt assert.rejects enroll(file, profile + '-replay'), /already used/
+    assert.ok not fs.existsSync(profile + '-replay')
+    check = -> remote profile, 'status', []
+    waitForIt assert.rejects check(), /unavailable/
+    # Revoke before sending the final bytes, after a second client sees the busy signal.
+    {token} = JSON.parse fs.readFileSync profile
+    headers = {authorization: 'Bearer ' + token, 'content-length': 4}
+    pending = https.request url + '/status', {ca: cert, method: 'POST', headers}
+    reply = once pending, 'response'
+    pending.write 'a'
+    waitForIt sleep 100
+    waitForIt assert.rejects check(), /busy/
+    assert.equal grants.revoke().revoked, 1
+    pending.end 'bcd'
+    [result] = waitForIt reply
+    assert.equal result.statusCode, 403
+    assert.match (waitForIt buffer result).toString(), /revoked/
+    waitForIt assert.rejects check(), /denied/
+    # A local receiver reports resource failures without disclosing paths.
+    port = Number waitForIt choosePort()
+    local = waitForIt receiver port, join(dir,'store'), 'unused', {}, {}
+    waitForIt listen local.server, [socketPath]
+    attempt
+      invalid = http.get {socketPath}
+      [refused] = waitForIt once invalid, 'response'
+      assert.equal refused.statusCode, 409
+      refused.resume()
+      grants.invite url, file + '2'
+      waitForIt enroll file + '2', profile + '2'
+      # A standalone capacity check obtains its own memory sample.
+      assert.doesNotThrow -> capacity dir
+      assert.throws (-> capacity dir, 0), /Insufficient/
+      waitForIt assert.rejects preflight({status: -> state: 'reconciling'}, port, dir), /generation/
+      mock = t.mock.method fs, 'statfsSync', -> {bavail: 1, bsize: 4096}
+      waitForIt assert.rejects remote(profile + '2', 'preflight', []), /Insufficient/
+      mock.mock.restore()
+    regardless
+      waitForIt close local.server
+      waitForIt local.stop()
+  regardless
+    grants.close()
+    waitForIt close server
+    fs.rmSync dir, recursive: yes, force: yes
+
+# Refuse a mismatched site, restart on a stale socket, then deploy two
+# signed releases using the same CLI a paired operator would install.
+test 'remote approval, discard, retained rollback and reviewed restart', ->
+  waitForIt releases (a, b) ->
+    waitForIt withStore (bindings) ->
+      waitForIt setup a.release, bindings
+      dir = fs.mkdtempSync join(tmpdir(), 'earvin-services-')
+      certificate dir, 'host'
+      port = waitForIt choosePort()
+      site = a.report.provenance.candidate.origin
+      env = Object.assign {}, process.env, bindings,
+        EARVIN_AUTH: dir
+        EARVIN_SOCKET: join(dir, 'cafe.sock')
+        EARVIN_STORE: join(dir, 'store')
+        EARVIN_PUBLIC_KEY: a.release.publicKey
+        EARVIN_APPLICATION: a.report.provenance.application
+        EARVIN_SITE: 'https://other.example'
+        EARVIN_PORT: port
+        EARVIN_AGENT_PORT: waitForIt choosePort()
+        EARVIN_VERSIONS: join(dir, 'versions.json')
+      fs.writeFileSync env.EARVIN_VERSIONS, JSON.stringify a.report.provenance.candidate.versions
+      start = (name) ->
+        child = spawn process.execPath, [cli, name], {env, stdio: ['ignore','pipe','inherit']}
+        [output] = waitForIt once child.stdout, 'data', signal: AbortSignal.timeout(10000)
+        assert.equal JSON.parse(output).service, name
+        child
+      stop = (child, signal = 'SIGTERM') ->
+        if child and child.exitCode is nothing and child.signalCode is nothing
+          done = once child, 'exit'
+          child.kill signal
+          waitForIt done
+      profile = join dir, 'profile'
+      file = join dir, 'invitation'
+      call = (action, args = []) -> remote profile, action, args
+      stage = ({archive, fingerprint, digest}, id) -> call 'stage', [archive, fingerprint, digest, id]
+      approve = (build, id) -> call 'approve', [build.digest, id]
+      endpoint = nothing
+      worker = nothing
+      attempt
+        thanos env.EARVIN_ADDRESS
+        endpoint = waitForIt start 'agent'
+        env.EARVIN_ADDRESS = '127.0.0.1'
+        worker = waitForIt start 'receiver'
+        run ['invite', dir, 'https://127.0.0.1:' + env.EARVIN_AGENT_PORT, file]
+        assert.ok run(['enroll', file, profile]).paired
+        assert.equal run(['remote', profile, 'preflight']).state, 'idle'
+        # The listener may have been claimed by a different site since
+        # preflight. Recheck before staging and leave that site untouched.
+        neighbor = http.createServer (req, res) -> res.end 'independent'
+        waitForIt listen neighbor, [Number(port), '127.0.0.1']
+        attempt
+          waitForIt assert.rejects call('preflight'), /refused/
+          waitForIt assert.rejects stage(a.release, 'conflict'), /refused/
+          response = waitForIt fetch 'http://127.0.0.1:' + port
+          assert.equal waitForIt response.text(), 'independent'
+        regardless
+          waitForIt close neighbor
+        waitForIt assert.rejects stage(a.release, 'wrong-site'), /refused/
+        waitForIt stop worker
+        worker = waitForIt start 'receiver'
+        waitForIt stop worker, 'SIGKILL'
+        env.EARVIN_SITE = site
+        worker = waitForIt start 'receiver'
+        waitForIt assert.rejects call('state-seed'), /refused/
+        waitForIt assert.rejects call('stage-invalid'), /refused/
+        assert.equal (waitForIt stage a.release, 'first').state, 'ready'
+        assert.ok (waitForIt stage a.release, 'first').duplicate
+        waitForIt assert.rejects approve(b.release, 'first'), /refused/
+        waitForIt approve a.release, 'first'
+        assert.equal (waitForIt call 'reconcile').observed, a.release.digest
+        waitForIt stage b.release, 'preview'
+        assert.equal (waitForIt call 'discard').staged, nothing
+        waitForIt stage b.release, 'second'
+        waitForIt approve b.release, 'second'
+        assert.equal (waitForIt call 'releases').retained.length, 2
+        snapshot = run ['remote', profile, 'report']
+        assert.equal snapshot.health, 'healthy'
+        assert.equal snapshot.serving, b.release.digest
+        assert.equal snapshot.expected.revision, b.report.provenance.commit
+        assert.equal run(['remote', profile, 'trace', 'preview']).phase, 'discarded'
+        waitForIt assert.rejects call('trace', ['invalid/id']), /refused/
+        plan = waitForIt call 'rollback', [a.release.digest]
+        assert.ok not JSON.stringify(waitForIt call 'report').includes plan.approval
+        waitForIt call 'confirm', [plan.approval]
+        waitForIt stop worker
+        worker = waitForIt start 'receiver'
+        offline = waitForIt call 'report'
+        assert.equal offline.health, 'idle'
+        assert.equal offline.serving, nothing
+        assert.equal offline.history.activations[0].action, 'rollback'
+        assert.equal (waitForIt call 'trace', ['second']).phase, 'active'
+        review = waitForIt call 'resume'
+        waitForIt call 'confirm', [review.approval]
+        assert.equal (waitForIt call 'status').observed, a.release.digest
+        waitForIt stop endpoint
+        endpoint = waitForIt start 'agent'
+        assert.equal (waitForIt call 'status').observed, a.release.digest
+        assert.equal run(['revoke', dir]).revoked, 1
+        waitForIt assert.rejects call('status'), /denied/
+      regardless
+        waitForIt stop endpoint
+        waitForIt stop worker
+        fs.rmSync dir, recursive: yes, force: yes

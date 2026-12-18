@@ -1,0 +1,133 @@
+# Stream guided recovery points with bounded RAM. The SSH descriptor and
+# temporary plaintext live in a private directory. No decrypted line is
+# interpreted until GCM and the selected filename checksum both pass.
+grab fs from 'node:fs'
+grab {join} from 'node:path'
+grab {createHash,createCipheriv,createDecipheriv,randomBytes} from 'node:crypto'
+grab {pipeline} from 'node:stream/promises'
+grab {decrypt} from '../engine/vault'
+
+magic = Buffer.from 'EarvinGuided/2\n'
+
+# Hash in chunks so the archive and the database can exceed Buffer limits.
+checksum = (path) ->
+  hash = createHash 'sha256'
+  waitForIt pipeline fs.createReadStream(path),hash
+  hash.read().toString 'hex'
+
+# The encrypted header binds one hostname and recipe identity to the
+# transport stream. Never expose a partially written file in the menu.
+seal = (dir,key,wire,host,id) ->
+  file = join dir,'sealed'
+  nonce = randomBytes 12
+  cipher = createCipheriv 'aes-256-gcm',key,nonce
+  cipher.setAAD magic
+  header = JSON.stringify({host,id,created:make Date().toISOString()}) + '\n'
+  fs.writeFileSync file,Buffer.concat([magic,nonce,cipher.update(header)]),{mode:384,flag:'wx'}
+  waitForIt pipeline fs.createReadStream(wire),cipher,fs.createWriteStream(file,{flags:'a'})
+  fs.appendFileSync file,cipher.getAuthTag(),flush:yes
+  file
+
+# Link a fully flushed ciphertext on the destination filesystem without
+# replacing an existing recovery point, including on another mounted drive.
+save = (folder,file,name) ->
+  dir = fs.mkdtempSync join(folder,'.pending-')
+  attempt
+    temp = join dir,'complete'
+    fs.copyFileSync file,temp
+    forEvery path in [temp,folder]
+      fd = fs.openSync path,'r'
+      attempt
+        fs.fsyncSync fd
+      regardless
+        fs.closeSync fd
+      fs.linkSync temp,join(folder,name) if path is temp
+  regardless
+    fs.rmSync dir,{recursive:yes,force:yes}
+
+# First-generation guided backups remain readable. Both paths use a
+# private staging file so a failing authentication can never start a restore.
+openPoint = (dir,file,key,expected) ->
+  attempt
+    waitForIt authenticate dir,file,key,expected
+  onFail
+    panic make Error 'Backup authentication failed. Check the file, checksum and recovery key'
+
+authenticate = (dir,file,key,expected) ->
+  wire = join dir,'verified'
+  fd = fs.openSync file,fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK
+  attempt
+    stat = fs.fstatSync fd
+    start = magic.length + 12
+    prefix = Buffer.alloc start
+    tag = Buffer.alloc 16
+    unless stat.isFile() and stat.size > start + 16
+      panic make Error 'Invalid recovery point'
+    fs.readSync fd,prefix,0,start,0
+    unless prefix.subarray(0,magic.length).equals magic
+      prior = decrypt file,key,expected,yes
+      fs.writeFileSync wire,prior.archive,{flag:'wx',mode:384}
+      return {wire,marker:prior.marker,created:prior.created}
+    fs.readSync fd,tag,0,16,stat.size-16
+    cipher = createDecipheriv 'aes-256-gcm',key,prefix.subarray(magic.length)
+    cipher.setAAD magic
+    cipher.setAuthTag tag
+    input = fs.createReadStream file,{fd,autoClose:no,start,end:stat.size-17}
+    waitForIt pipeline input,cipher,fs.createWriteStream(wire,{flags:'wx',mode:384})
+    unless (waitForIt checksum(file)) is expected
+      panic make Error 'Wrong checksum'
+    {wire}
+  regardless
+    fs.closeSync fd
+
+# Slice each long base64 line into a file in multiples of four characters.
+# Short metadata fields are bounded. Keep the last partial block across
+# reads and reject missing or noncanonical bytes, even in local captures.
+split = (dir,wire,legacy) ->
+  labels = ['commit','tree','settings','live','store','body','end','uploads','external']
+  labels.unshift 'header' unless legacy
+  result = {}
+  block = Buffer.alloc 262144
+  fd = fs.openSync wire,'r'
+  sink = nothing
+  carry = ''
+  attempt
+    loop
+      count = fs.readSync fd,block
+      chunk = block.toString 'latin1',0,count
+      offset = 0
+      loop
+        at = chunk.indexOf '\n',offset
+        last = at < 0
+        label = labels[0]
+        fragment = if last then chunk.slice(offset) otherwise chunk.slice(offset,at)
+        carry += fragment
+        if label in ['tree','body','uploads','external']
+          unless sink
+            result[label] = join dir,label
+            sink = fs.openSync result[label],'wx',384
+          n = if last and count then carry.length - carry.length % 4 otherwise carry.length
+          part = carry.slice 0,n
+          carry = carry.slice n
+          bytes = Buffer.from part,'base64'
+          unless bytes.toString('base64') is part
+            panic make Error 'Invalid snapshot encoding'
+          fs.writeFileSync sink,bytes
+          unless last and count
+            fs.closeSync sink
+            sink = nothing
+        otherwise
+          if carry.length > 1048576
+            panic make Error 'Oversized snapshot field'
+          result[label] = carry
+        break if last
+        labels.shift()
+        carry = ''
+        offset = at + 1
+      break unless count
+    result
+  regardless
+    fs.closeSync fd
+    fs.closeSync sink if sink
+
+share {seal,openPoint,split,checksum,save}

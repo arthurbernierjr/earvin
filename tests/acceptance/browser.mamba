@@ -1,0 +1,145 @@
+# Open three Chromium sessions, each with its own account and $13.85 cart.
+# The beforeCheckout hook can switch releases while all three
+# tabs still hold the original JavaScript. Edit each cart against the new
+# API, reload to pick up the new bundle, then check out with the same token.
+#
+# In a switch rehearsal the restart hook rolls back after payment. Exercise
+# the newer handlers against the older API before reloading and rebooting.
+# Compare the paid row with the visible receipt after restart and a fresh
+# login. Page errors or horizontal overflow at a screenshot fail the run.
+grab {chromium} from 'playwright'
+grab {randomUUID} from 'node:crypto'
+grab {mkdirSync} from 'node:fs'
+grab {join} from 'node:path'
+grab assert from 'node:assert/strict'
+grab {request} from './contract'
+
+# Each viewport has its own account and real Kofu session.
+order = (browser, origin, width, height, folder, switched) ->
+  page = waitForIt browser.newPage viewport: {width, height}
+  page.setDefaultTimeout 10000
+  errors = []
+  page.on 'pageerror', (error) -> errors.push error.message
+  email = "#{randomUUID()}@example.com"
+  password = randomUUID()
+  waitForIt page.goto origin
+  waitForIt page.click '[data-auth-toggle]'
+  waitForIt page.fill 'input[name=name]', 'Ann'
+  waitForIt page.fill 'input[name=email]', email
+  waitForIt page.fill 'input[name=password]', password
+  assert.ok waitForIt page.isDisabled 'button:has-text("SIGN UP")'
+  waitForIt page.fill 'input[name=confirm]', password
+  waitForIt page.click 'button:has-text("SIGN UP")'
+  waitForIt page.waitForSelector 'text=Hamburger'
+  assert.equal page.url(), origin + '/orders/new'
+  assert.equal waitForIt page.locator('ul li').count(), 7
+  waitForIt page.click 'div:has(> div:text-is("Hamburger")) button:has-text("ADD")'
+  waitForIt page.waitForSelector 'section >> text=$5.95'
+  waitForIt page.click 'button:has-text("+") >> nth=0'
+  waitForIt page.waitForSelector 'section >> text=$11.90'
+  waitForIt page.getByRole('button', {name: 'Mexican', exact: yes}).focus()
+  waitForIt page.keyboard.press 'Enter'
+  waitForIt page.click 'div:has(> div:text-is("Taco")) button:has-text("ADD")'
+  waitForIt page.waitForSelector 'section >> text=$13.85'
+  token = waitForIt page.evaluate -> localStorage.getItem 'token'
+  call = request origin
+  cart = waitForIt call 'GET', '/api/orders/cart', 200, token
+  assert.equal cart.totalQty, 3
+  assert.equal cart.lineItems.length, 2
+  assert.equal cart.orderTotal, 13.85
+  # Record visual evidence without recording the bearer token.
+  shot = (name) ->
+    assert.ok waitForIt page.evaluate -> document.documentElement.scrollWidth <= innerWidth
+    waitForIt page.screenshot path: join(folder, "#{width}-#{name}.png")
+  waitForIt shot 'cart'
+  # Leave the populated cart open until all test viewports reach this point.
+  checkout = ->
+    if switched
+      # r042 remains in memory. Prove the old handlers can still edit the
+      # original cart using r044 before loading the new browser bundle.
+      assert.ok (waitForIt page.locator('script[src]').first().getAttribute 'src').includes switched.from
+      waitForIt page.click 'button:has-text("+") >> nth=0'
+      waitForIt page.waitForSelector 'section >> text=$19.80'
+      waitForIt page.click 'button:text-is("−") >> nth=0'
+      waitForIt page.waitForSelector 'section >> text=$13.85'
+    waitForIt page.reload()
+    if switched
+      assert.ok (waitForIt page.locator('script[src]').first().getAttribute 'src').includes switched.to
+    assert.equal waitForIt page.evaluate(-> localStorage.getItem 'token'), token
+    restored = waitForIt call 'GET', '/api/orders/cart', 200, token
+    if switched
+      assert.equal restored._id, cart._id
+      assert.equal restored.totalQty, 3
+      assert.equal restored.orderTotal, 13.85
+      assert.deepEqual _.pluck(restored.lineItems, '_id'), _.pluck(cart.lineItems, '_id')
+    otherwise
+      assert.deepEqual restored, cart
+    waitForIt page.waitForSelector 'section >> text=$13.85'
+    waitForIt page.click 'button:has-text("CHECKOUT")'
+    waitForIt page.waitForSelector 'text=Order Id:'
+    assert.equal page.url(), origin + '/orders'
+    # Check the full database identity and amount as well as the displayed label.
+    verify = ->
+      history = waitForIt call 'GET', '/api/orders/history', 200, token
+      assert.equal history.length, 1
+      assert.equal history[0]._id, cart._id
+      assert.equal history[0].orderTotal, 13.85
+      assert.equal history[0].isPaid, yes
+      waitForIt page.waitForSelector 'section >> text=$13.85'
+      waitForIt page.waitForSelector "text=Order Id: #{history[0].orderId}"
+      assert.deepEqual errors, []
+    waitForIt verify()
+    switched.orders.push {token, order: restored} if switched
+    # Exercise the still-loaded r044 handlers against the restored API.
+    # Then refresh the deep link and read the receipt from the r042 bundle.
+    oldTab = ->
+      assert.ok (waitForIt page.locator('script[src]').first().getAttribute 'src').includes switched.to
+      waitForIt page.click 'text=NEW ORDER'
+      waitForIt page.waitForSelector 'text=Hamburger'
+      waitForIt page.click 'text=PREVIOUS ORDERS'
+      waitForIt verify()
+      waitForIt page.reload()
+      assert.ok (waitForIt page.locator('script[src]').first().getAttribute 'src').includes switched.from
+      assert.equal waitForIt page.evaluate(-> localStorage.getItem 'token'), token
+      waitForIt verify()
+      waitForIt shot 'rollback'
+    afterRestart = ->
+      waitForIt page.reload()
+      waitForIt verify()
+      waitForIt shot 'history'
+      waitForIt page.click 'button:has-text("LOG OUT")'
+      waitForIt page.waitForSelector 'button:has-text("LOG IN")'
+      assert.equal waitForIt page.evaluate(-> localStorage.getItem 'token'), nothing
+      waitForIt page.fill 'input[name=email]', email
+      waitForIt page.fill 'input[name=password]', password
+      waitForIt page.click 'button:has-text("LOG IN")'
+      waitForIt page.click 'text=PREVIOUS ORDERS'
+      waitForIt verify()
+      waitForIt page.close()
+      event = if switched then "rollback, service restart" otherwise "restart"
+      present "PASS #{width}px · $13.85 receipt survived #{event} and login"
+    {afterRestart, oldTab}
+  checkout
+
+# Exercise every supported width on the built cafe, keeping the database intact.
+browsers = (origin, restart, label = 'cafe', beforeCheckout, switched) ->
+  folder = join process.cwd(), 'artifacts', label
+  mkdirSync folder, recursive: yes
+  browser = waitForIt chromium.launch()
+  attempt
+    pending = []
+    forEvery [width, height] in [[1440, 900], [834, 1194], [390, 844]]
+      pending.push waitForIt order browser, origin, width, height, folder, switched
+    waitForIt beforeCheckout() if beforeCheckout
+    checks = []
+    forEvery checkout in pending
+      checks.push waitForIt checkout()
+    waitForIt restart()
+    if switched
+      waitForIt check.oldTab() forEvery check in checks
+      waitForIt switched.reboot()
+    waitForIt check.afterRestart() forEvery check in checks
+  regardless
+    waitForIt browser.close()
+
+share {browsers}

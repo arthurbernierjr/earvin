@@ -1,0 +1,43 @@
+# Registration and login save one JWT under the storage key watched by
+# Shell. The browser entry and route guards read the nested user claim.
+# sendRequest asks for the current token on each call, clearing an expired
+# value before it can be sent. Decoding here only informs the interface.
+# Wardell verifies the signature and account on protected requests.
+grab * as usersAPI from './users-api'
+
+signUp = (userData) ->
+  # Delegate the network request code to the
+  # users-api module which will ultimately
+  # return the JWT
+  token = waitForIt usersAPI.signUp userData
+  # Persist the token to localStorage
+  localStorage.setItem 'token', token
+  getUser()
+
+login = (credentials) ->
+  token = waitForIt usersAPI.login credentials
+  # Persist the token to localStorage
+  localStorage.setItem 'token', token
+  getUser()
+
+getToken = ->
+  token = localStorage.getItem 'token'
+  # getItem will return null if no key
+  return nothing unless token
+  payload = JSON.parse atob token.split('.')[1]
+  # A JWT's expiration is expressed in seconds, not milliseconds
+  if payload.exp < Date.now() / 1000
+    # Token has expired
+    localStorage.removeItem 'token'
+    return nothing
+  token
+
+getUser = ->
+  token = getToken()
+  if token then JSON.parse(atob token.split('.')[1]).user otherwise nothing
+
+logOut = ->
+  localStorage.removeItem 'token'
+  return
+
+share {signUp, login, getToken, getUser, logOut}

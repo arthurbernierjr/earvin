@@ -1,0 +1,8 @@
+# Reproduce a complete plan without requiring a commit in the developer's checkout.
+# Print doctor and plan output for the same temporary Goat Cafe commit.
+# Both commands use the version-only bindings fixture and must exit cleanly
+# before withProject removes the checkout. No signing key is needed here.
+grab {withProject, bindings} from './fixture'
+withProject ({run}) ->
+  present run ['doctor', '--bindings', bindings]
+  present run ['plan', '--bindings', bindings]

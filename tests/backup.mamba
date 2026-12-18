@@ -1,0 +1,181 @@
+# Start with short key reads, damaged ciphertext, malformed authenticated
+# contents and an interrupted readiness streak. Then use the Todo rehearsal
+# to separate failures before capture, before createdb and after pg_restore.
+# On the source, recompute a valid key proof for a different model layout.
+# On the target, re-encrypt a mismatched marker so even offline verification
+# has to compare the fingerprint in the signed release.
+#
+# Re-signing without that fingerprint exercises the legacy restore path and
+# the refusal to make another backup from it. A marker that differs from the
+# restored dump must leave the archive unpublished. Both Todo and Goat Cafe
+# finish with real session and data checks against a replacement cluster.
+grab fs from 'node:fs'
+grab assert from 'node:assert/strict'
+grab {test} from 'node:test'
+grab {tmpdir} from 'node:os'
+grab {join} from 'node:path'
+grab {randomBytes,createCipheriv} from 'node:crypto'
+grab {execFileSync,spawnSync} from 'node:child_process'
+grab {rehearse} from './acceptance/disaster'
+grab {binaries} from './acceptance/runtime'
+grab {digest} from '../dist/engine/source'
+grab {qualify} from '../dist/engine/probes'
+grab {proof} from '../dist/engine/store'
+grab {authenticate,encode,seal} from '../dist/engine/archive'
+grab {generateKeyPairSync} from 'node:crypto'
+grab {operate} from '../dist/engine/backup'
+grab {loadKey,encrypt,decrypt,publish} from '../dist/engine/vault'
+
+# A restored worker can lose liveness between good probes. Force the exact
+# response order without racing the one-second process startup deadline.
+test 'A failed live probe resets recovery readiness and skips the database probe', (t) ->
+  state = {origin:'http://127.0.0.1',attempts:0}
+  calls = []
+  t.mock.method globalThis,'fetch',(url) ->
+    name = url.split('/').at(-1)
+    calls.push name
+    if calls.length is 4
+      assert.equal state.stage,'liveness'
+      assert.equal state.passes,0
+    Response.json {live:calls.length isnt 3,ready:yes}
+  waitForIt qualify state,2,AbortSignal.timeout(10000)
+  assert.deepEqual calls,['live','ready','live','live','ready','live','ready']
+  assert.equal state.passes,2
+  assert.equal state.attempts,4
+
+# Catch accidental changes to key confidentiality, format and file handling.
+test 'Private files, authenticated bytes and bounded decoding', (t) ->
+  folder = fs.mkdtempSync join(tmpdir(),'earvin-key-')
+  attempt
+    path = join folder,'key'
+    key = randomBytes 32
+    fs.writeFileSync path,key,mode:384
+    assert.throws (-> loadKey folder),/owner-only/
+    fs.chmodSync path,420
+    assert.throws (-> loadKey path),/owner-only/
+    fs.chmodSync path,384
+    fs.linkSync path,join(folder,'second')
+    assert.throws (-> loadKey path),/owner-only/
+    fs.unlinkSync join(folder,'second')
+    short = t.mock.method fs,'readSync', -> 0
+    assert.throws (-> loadKey path),/owner-only/
+    short.mock.restore()
+    assert.deepEqual loadKey(path),key
+    assert.throws (-> publish path,key),/EEXIST/
+    archive = Buffer.from 'release'
+    dump = Buffer.from 'PGDMP-private-content'
+    snapshot = -> encrypt key,archive,dump,{}
+    bytes = snapshot()
+    assert.ok not bytes.includes dump
+    assert.notDeepEqual bytes,snapshot()
+    file = join folder,'backup'
+    fs.writeFileSync file,bytes
+    assert.throws (-> decrypt file,randomBytes(32),digest(bytes)),/authentication/
+    assert.throws (-> decrypt file,key,'wrong'),/authentication/
+    bad = (value) ->
+      fs.writeFileSync file,value
+      assert.throws (-> decrypt file,key,digest(value)),/authentication/
+    bytes[33] = bytes[33] ^ 1
+    bad bytes
+    bad Buffer.from('invalid')
+    bad encrypt(key,archive,archive,{})
+    assert.throws (-> encrypt key,archive,dump,'x'.repeat(66000)),/Oversized/
+    # Authentic envelope with no header terminator, from a faulty writer.
+    prefix = Buffer.from 'EarvinBackup/1\n'
+    nonce = randomBytes 12
+    cipher = createCipheriv 'aes-256-gcm',key,nonce
+    cipher.setAAD prefix
+    bad Buffer.concat [prefix,nonce,cipher.update(archive),cipher.final(),cipher.getAuthTag()]
+  regardless
+    fs.rmSync folder,recursive:yes,force:yes
+
+# Damage the disposable original only after its good snapshot is complete.
+source = (env, args) ->
+  flags = Object.assign {},args,{'--out':args['--out'] + '.invalid'}
+  pg = {PGHOST:make URL(env.POSTGRES_URI).searchParams.get('host'),PGDATABASE:'postgres',PGUSER:'wardell'}
+  sql = (text) -> execFileSync join(binaries(),'psql'),['-X','-c',text],{env:pg}
+  # A genuine store with the same labels and keys can have different fields.
+  # Recompute a valid proof to make the model fingerprint the only difference.
+  fields = JSON.parse execFileSync(join(binaries(),'psql'),['-XAt','-c','SELECT identity FROM earvin_state'],{env:pg}).toString()
+  fields[6] = '0'.repeat 64
+  different = JSON.stringify fields
+  signature = proof env,'challenge',different
+  sql "UPDATE earvin_state SET identity='#{different}',challenge='challenge',proof='#{signature}'"
+  waitForIt assert.rejects operate('backup',flags,env),/model layout/
+  sql "UPDATE earvin_state SET identity='invalid'"
+  waitForIt assert.rejects operate('backup',flags,env),/must match/
+  sql 'DELETE FROM earvin_state'
+  waitForIt assert.rejects operate('backup',flags,env),/invalid Earvin/
+  assert.equal fs.existsSync(flags['--out']),no
+
+# Bad flags or secrets must leave the requested database name available.
+# A valid envelope with a mismatched database must never publish a release.
+target = (env, flags) ->
+  recover = (changes, settings = {}) ->
+    operate 'restore',Object.assign({},flags,changes),Object.assign({},env,settings)
+  # Exercise the three CLI schemas and the successful offline path under coverage.
+  cli = join __dirname,'../dist/cli/earvin.js'
+  forEvery name in ['backup','restore']
+    run = spawnSync process.execPath,[cli,name],encoding:'utf8'
+    assert.equal run.status,1
+    assert.match run.stderr + run.stdout,/Required option/
+  args = [cli,'backup-verify']
+  forEvery option in Object.keys(flags) when option not in ['--out','--target']
+    args.push option,flags[option]
+  result = JSON.parse execFileSync process.execPath,args
+  assert.equal result.state,'authenticated'
+  assert.equal result.layout,'matched'
+  waitForIt assert.rejects operate('other',flags,env),/Expected restore/
+  waitForIt assert.rejects recover({'--out':flags['--backup']}),/unused output/
+  waitForIt assert.rejects recover({'--target':'bad-name'}),/lowercase/
+  waitForIt assert.rejects recover({'--digest':'0'.repeat(64)}),/./
+  waitForIt assert.rejects recover({},{SECRET:'wrong'}),/must match/
+  waitForIt assert.rejects recover({},{SECRET:env.KOFU_SESSION_KEY}),/independent/
+  forEvery uri in ['http://a@localhost/db','postgres://a@localhost/db?port=1&port=2','postgres://a@remote/db?sslmode=disable','postgres://a@localhost:5432/db?port=1234']
+    waitForIt assert.rejects recover({},{POSTGRES_URI:uri}),/TLS mode/
+  forEvery uri in ['postgresql://alice@localhost/db','postgres://bob@127.0.0.1:5432/db?sslmode=disable']
+    waitForIt assert.rejects recover({},{POSTGRES_URI:uri,EARVIN_PG_BIN:'/nonexistent'}),/createdb failed/
+  key = loadKey flags['--key-file']
+  {archive,dump,marker} = decrypt flags['--backup'],key,flags['--checksum']
+  # Re-encrypt a mismatched marker under the correct key. Offline checking
+  # must reject it. Restore must reject before it even invokes createdb.
+  fields = JSON.parse marker.identity
+  fields[6] = 'f'.repeat 64
+  other = Object.assign {},marker,{identity:JSON.stringify(fields)}
+  bytes = encrypt key,archive,dump,other
+  changedPath = flags['--backup'] + '.layout'
+  publish changedPath,bytes
+  changedFlags = Object.assign {},flags,{'--backup':changedPath,'--checksum':digest(bytes)}
+  waitForIt assert.rejects operate('backup-verify',changedFlags,{}),/model layout/
+  waitForIt assert.rejects recover(changedFlags,{EARVIN_PG_BIN:'/nonexistent'}),/model layout/
+  # A previously signed release can still be restored. Its offline check
+  # must tell the owner that startup is the first actual layout check.
+  original = authenticate archive,require('../dist/engine/archive').key(flags['--public-key'],no),flags['--expect'],flags['--digest']
+  thanos original.provenance.layout
+  keys = generateKeyPairSync 'ed25519'
+  old = seal encode(original.files,original.provenance),keys.privateKey
+  oldFile = flags['--backup'] + '.legacy'
+  fs.writeFileSync oldFile + '.pem',keys.publicKey.export({format:'pem',type:'spki'})
+  legacy = encrypt key,old,dump,marker
+  publish oldFile,legacy
+  trust = Object.assign {},flags,{'--public-key':oldFile + '.pem','--digest':digest(old),'--backup':oldFile,'--checksum':digest(legacy)}
+  # A legacy archive has no signed layout to fall back on. Even with the
+  # right encryption key a malformed identity must fail before any DB work.
+  broken = encrypt key,old,dump,Object.assign({},marker,{identity:'['})
+  publish oldFile + '.broken',broken
+  malformed = Object.assign {},trust,{'--backup':oldFile + '.broken','--checksum':digest(broken)}
+  waitForIt assert.rejects operate('backup-verify',malformed,{}),/model layout/
+  assert.equal (waitForIt operate 'backup-verify',trust,{}).layout,'unrecorded'
+  waitForIt recover Object.assign({},trust,{'--target':'legacydb','--out':oldFile + '.earvin'})
+  legacyEnv = Object.assign {},env,{POSTGRES_URI:env.POSTGRES_URI.replace('/postgres?', '/legacydb?')}
+  oldFlags = Object.assign {},trust,{'--archive':oldFile + '.earvin'}
+  waitForIt assert.rejects operate('backup',oldFlags,legacyEnv),/Rebuild/
+  marker.extra = yes
+  changed = encrypt key,archive,dump,marker
+  path = flags['--backup'] + '.different'
+  publish path,changed
+  waitForIt assert.rejects recover({'--target':'isolated','--backup':path,'--checksum':digest(changed)}),/Restore incomplete/
+  assert.equal fs.existsSync(flags['--out']),no
+
+test 'Todo recovers completed tasks, viewers and revision conflicts', -> rehearse 'todos',1,{source,target}
+test 'Goat Cafe recovers receipts, open carts and customer access', -> rehearse 'goat-cafe'

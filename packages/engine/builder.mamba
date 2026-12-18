@@ -1,0 +1,164 @@
+# build takes one snapshot while rechecking the approved Git plan. Each
+# compileOnce starts in a fresh directory with only the cached tarballs
+# selected by the lockfile. Bubblewrap clears the caller's environment and
+# keeps the signing key outside the build, test and inspection processes.
+#
+# Tests use the development install. To measure the models that will ship,
+# copy the selected app and bundle into a separate production install and
+# run layout.mamba there. Extra output alongside the hash stops the build.
+# The fingerprint travels in the compressed provenance, so a difference in
+# models alone can break reproducibility. The parent signs only after two
+# runs agree byte for byte and authenticates the result before writing it.
+grab fs from 'node:fs'
+grab {join, dirname, resolve} from 'node:path'
+grab {homedir, tmpdir} from 'node:os'
+grab {spawnSync} from 'node:child_process'
+grab {createPublicKey} from 'node:crypto'
+grab {plan} from './plan'
+grab {advance} from './lifecycle'
+grab {digest} from './source'
+grab {application, safeName, compatible, bundle, dependencies, validate} from './payload'
+grab {runtime, encode, key, seal, authenticate} from './archive'
+
+# Builds use a local content cache even when invoked directly outside npm.
+cacheDir = (env) -> env.EARVIN_NPM_CACHE orElse env.npm_config_cache orElse join(homedir(), '.npm')
+toolchain = resolve dirname(fs.realpathSync(join(dirname(process.execPath), 'npm'))), '..'
+
+# npm's SHA-512 content cache permits offline ci without mounting a developer's
+# npm settings, unrelated packages, installation history or credentials.
+prime = (folder, lock, cache) ->
+  forEvery [name, pkg] in Object.entries(lock.packages) when name and compatible(pkg)
+    hash = Buffer.from(pkg.integrity.slice(7), 'base64').toString 'hex'
+    path = join '_cacache/content-v2/sha512', hash.slice(0, 2), hash.slice(2, 4), hash.slice(4)
+    dest = join folder, path
+    fs.mkdirSync dirname(dest), recursive: yes
+    attempt
+      fs.copyFileSync join(cache, path), dest
+    onFail issue
+      panic make Error 'Incomplete npm cache. Warm it with npm ci --ignore-scripts for this target'
+
+# Install in a writable empty project. Compile with only .wardell writable.
+# Tests see a read-only build. Each invocation gets new PID and network namespaces.
+isolated = (project, cache, stage, args) ->
+  flags = [
+    '--unshare-all', '--die-with-parent', '--new-session', '--clearenv'
+    '--ro-bind', '/usr/bin', '/usr/bin', '--ro-bind', '/usr/lib', '/usr/lib'
+    '--ro-bind', '/usr/lib64', '/usr/lib64'
+    '--symlink', 'usr/lib', '/lib', '--symlink', 'usr/lib64', '/lib64', '--symlink', 'usr/bin', '/bin'
+    '--ro-bind', process.execPath, '/tools/node', '--ro-bind', toolchain, '/npm'
+    '--symlink', '/npm/bin/npm-cli.js', '/tools/npm'
+    '--dev', '/dev', '--proc', '/proc', '--tmpfs', '/tmp'
+    '--setenv', 'PATH', '/tools:/usr/bin:/bin', '--setenv', 'HOME', '/tmp'
+    '--setenv', 'TZ', 'UTC', '--setenv', 'LANG', 'C', '--setenv', 'SOURCE_DATE_EPOCH', '0'
+    '--setenv', 'npm_config_offline', 'true', '--setenv', 'npm_config_ignore_scripts', 'true'
+  ]
+  if stage is 'install'
+    flags.push '--ro-bind', cache, '/cache', '--bind', project, '/project'
+  otherwise
+    flags.push '--ro-bind', project, '/project'
+    flags.push '--bind', join(project, '.wardell'), '/project/.wardell' if stage is 'build'
+  flags.push '--chdir', '/project'
+  if stage is 'layout'
+    forEvery name in ['store.js','layout.js']
+      flags.push '--ro-bind',join(__dirname,name),'/tools/' + name
+    flags.push '/tools/node','/tools/layout.js'
+  otherwise
+    flags.push '/tools/npm'
+  result = spawnSync '/usr/bin/bwrap', flags.concat(args),
+    env: {}
+    timeout: 90000
+    killSignal: 'SIGKILL'
+    maxBuffer: 2097152
+    stdio: ['ignore', 'pipe', 'pipe']
+  unless result.status is 0
+    panic make Error "Isolated #{stage} failed. Check Bubblewrap, the npm cache and the project scripts"
+  result.stdout.toString().trim()
+
+# Never prune a tested install into a release. Build and test scripts have no
+# access to the separate production dependency tree, even if they create links.
+compileOnce = (snapshot, provenance, cache) ->
+  scratch = fs.mkdtempSync join(tmpdir(), 'earvin-build-')
+  attempt
+    project = join scratch, 'source'
+    prod = join scratch, 'production'
+    store = join scratch, 'cache'
+    files = make Map()
+    fs.mkdirSync project
+    fs.mkdirSync prod
+    forEvery [name, data] in Array.from snapshot
+      path = join project, safeName(name)
+      fs.mkdirSync dirname(path), recursive: yes
+      fs.writeFileSync path, data, flag: 'wx'
+      files.set name, data if application name
+    forEvery name in ['package.json', 'package-lock.json']
+      fs.writeFileSync join(prod, name), snapshot.get name
+    prime store, JSON.parse(snapshot.get('package-lock.json')), cache
+    install = ['ci', '--offline', '--ignore-scripts', '--no-audit', '--no-fund', '--cache', '/cache']
+    isolated project, store, 'install', install
+    fs.mkdirSync join(project, '.wardell')
+    isolated project, store, 'build', ['run', 'build']
+    isolated project, store, 'test', ['test']
+    bundle project, files
+    isolated prod, store, 'install', install.concat(['--omit=dev', '--no-bin-links'])
+    # Inspect only the files a release will actually load. The application
+    # cannot reach the signer, build cache or a real database from here.
+    forEvery [name, bytes] in Array.from files
+      path = join prod,name
+      fs.mkdirSync dirname(path), recursive: yes
+      fs.writeFileSync path,bytes
+    hash = isolated prod,store,'layout',[provenance.candidate.origin]
+    unless /^[a-f0-9]{64}$/.test hash
+      panic make Error 'Expected one model fingerprint. Check app factory output'
+    provenance.layout = hash
+    dependencies prod, files
+    validate files, provenance
+    encode files, provenance
+  regardless
+    fs.rmSync scratch, recursive: yes, force: yes
+
+# Run twice in independent workspaces and sign only identical streams.
+reproduce = (compile) ->
+  first = compile()
+  unless first.equals compile()
+    panic make Error 'Builds differ. No release signed'
+  first
+
+# The planner supplies a snapshot of exactly the bytes compared with Git blobs.
+# Neither a new checkout nor a second pass over mutable working files is needed.
+build = (root, inventory, expected, signingPath, output) ->
+  snapshot = make Map()
+  {fingerprint, details} = plan root, inventory, expected, snapshot
+  phase = advance {fingerprint, state: details.state}, 'building', expected
+  if fs.realpathSync(signingPath).startsWith(fs.realpathSync(root) + '/')
+    panic make Error 'Keep the signing key outside the checkout'
+  signer = key signingPath, yes
+  cache = cacheDir process.env
+  npm = join toolchain, 'package.json'
+  provenance =
+    application: details.configuration.name
+    plan: fingerprint
+    commit: details.source.head
+    lockfile: details.lockfile
+    packages: details.packages
+    target: runtime()
+    npm: JSON.parse(fs.readFileSync(npm)).version
+    builder: 'earvin/1'
+    builds: 2
+    candidate:
+      routes: details.configuration.routes
+      keepReleases: details.configuration.rollout.keepReleases
+      drainSeconds: details.configuration.rollout.drainSeconds
+      schema: details.configuration.rollout.schema
+      versions: details.secretVersions
+      origin: details.configuration.production.origin
+      consecutivePasses: details.configuration.rollout.consecutivePasses
+      deadlineSeconds: details.configuration.rollout.deadlineSeconds
+  bytes = reproduce -> compileOnce snapshot, provenance, cache
+  archive = seal bytes, signer
+  checksum = digest archive
+  {files} = authenticate archive, createPublicKey(signer), expected, checksum
+  verified = advance phase, 'verified', fingerprint
+  fs.writeFileSync output, archive, {flag: 'wx', mode: 384}
+  state: verified.state, digest: checksum, contentDigest: digest(bytes), files: files.size, bytes: archive.length, provenance: provenance
+
+share {build, prime, reproduce, cacheDir}

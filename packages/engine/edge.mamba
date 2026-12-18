@@ -1,0 +1,138 @@
+# Generate the public NGINX file consumed by earvin-edge.service. A new site
+# gets HTTP challenge files and redirects. Supplying a certificate directory
+# enables HTTPS with matching SNI and Host, a site-specific loopback upstream
+# and the route pattern checked by routes.mamba.
+# Shared inventories delimit every site so refresh can replace exactly one
+# section. domain.mamba validates the resulting file and owns the reload.
+#
+# Only the owner can enroll a hostname. All apps share a master process,
+# with a separate HTTP challenge directory and HTTPS route list per host.
+grab {pattern} from './routes'
+grab {isIP} from 'node:net'
+
+# Keep the IPv6 listener opt-in on hosts with only an A record.
+block = (site, pair) ->
+  index = site.slot orElse ''
+  prefix = if site.folder then site.folder + '/' otherwise ''
+  {host, origin, port, addresses} = site
+  dual = addresses.some (ip) -> isIP(ip) is 6
+  listen = (binding) ->
+    extra = if dual then " listen [::]:#{binding};" otherwise ''
+    "listen #{binding};" + extra
+
+  # Proxy only the approved application routes. Forward the normalized URI so
+  # both proxies agree about dot segments and encoded path separators.
+  secure = ''
+  if pair
+    secure = """
+    upstream listener#{index} {
+      server 127.0.0.1:#{port};
+      keepalive 16;
+      keepalive_timeout 1s;
+      keepalive_requests 1000;
+    }
+    server {
+      #{listen '443 ssl'}
+      server_name #{host};
+      ssl_certificate #{prefix}#{pair}/fullchain.pem;
+      ssl_certificate_key #{prefix}#{pair}/privkey.pem;
+      if ($ssl_server_name != "#{host}") { return 421; }
+      if ($secure_host#{index} = 0) { return 421; }
+      if ($host != "#{host}") { return 421; }
+      location ~ "#{pattern site.routes}" {
+        proxy_pass http://listener#{index}$uri$is_args$args;
+        # Read headers and a small JSON response together. Keep request
+        # buffering and the no-replay rule for edits and payments.
+        proxy_buffer_size 16k;
+        proxy_buffers 4 16k;
+        proxy_next_upstream off;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host #{host};
+        proxy_set_header X-Earvin-Site #{origin};
+        proxy_set_header Forwarded "";
+        proxy_set_header X-Forwarded-Host #{host};
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_hide_header X-Earvin-Routes;
+        proxy_hide_header X-Earvin-Origin;
+        proxy_hide_header X-Earvin-Release;
+        proxy_hide_header X-Earvin-Generation;
+        add_header X-Content-Type-Options nosniff always;
+      }
+      location / { return 404; }
+    }
+    """
+  plain = """
+    map $http_host $plain_host#{index} {
+      default 0;
+      "#{host}" 1;
+      "#{host}:80" 1;
+    }
+    map $http_host $secure_host#{index} {
+      default 0;
+      "#{host}" 1;
+      "#{host}:443" 1;
+    }
+    server {
+      #{listen '80'}
+      server_name #{host};
+      if ($plain_host#{index} = 0) { return 421; }
+      if ($host != "#{host}") { return 421; }
+      location ~ "^/[.]well-known/acme-challenge/[A-Za-z0-9_-]+$" {
+        root #{prefix}web;
+        try_files $uri =404;
+      }
+      location / { return 308 #{origin}$request_uri; }
+    }
+  """
+  # A shared edge gives each hostname its own upstream pool. Reloading
+  # a host creates new workers. Failed requests are never replayed.
+  return plain + '\n' + secure if site.folder
+  plain.replaceAll('\n','\n  ') + '\n  ' + secure
+
+# Produce one complete file. An atomic rename can restore the previous
+# configuration including every sibling after a failed reload.
+wrap = (servers, nameSettings = '') ->
+  """
+  daemon off;
+  error_log stderr;
+  pid edge.pid;
+  worker_processes 1;
+  events { worker_connections 1024; }
+  http {
+    access_log off;
+    #{nameSettings}map_hash_bucket_size 512;
+    server_tokens off;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    client_body_temp_path body;
+    proxy_temp_path proxy;
+    fastcgi_temp_path fastcgi;
+    uwsgi_temp_path uwsgi;
+    scgi_temp_path scgi;
+    #{servers}
+  }
+  """
+
+configuration = (site, pair) -> wrap block(site, pair)
+
+# Delimit each virtual host with a name that cannot occur in a route.
+# Updating one site never needs another site's network or database.
+section = (site, pair) ->
+  "# begin #{site.host}\n" + block(site, pair) + "\n# end #{site.host}\n"
+
+shared = (sites) ->
+  sections = (section(site) forEvery site in sites).join ''
+  wrap sections, 'server_names_hash_bucket_size 512;\n  '
+
+refresh = (previous, site, pair) ->
+  begin = "# begin #{site.host}\n"
+  finish = "\n# end #{site.host}\n"
+  first = previous.indexOf begin
+  last = previous.indexOf finish
+  unless first >= 0 and last > first and first is previous.lastIndexOf(begin) and last is previous.lastIndexOf(finish)
+    panic make Error 'Expected one complete host section in edge.conf'
+  previous.slice(0,first) + section(site, pair) + previous.slice(last + finish.length)
+
+share {configuration, shared, refresh}

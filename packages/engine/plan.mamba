@@ -1,0 +1,155 @@
+# Doctor and plan share inspect so package pins, required application files
+# and binding versions have the same meaning in both commands. Only planning
+# asks source.mamba to compare those inputs with the committed branch.
+# The builder can supply an empty Map to collect the bytes during that check.
+# The serialized details, including the proposed sequence of operations,
+# define the fingerprint. Changing that representation invalidates --expect.
+#
+# Local, deterministic deployment plans. All inspections are read-only.
+grab {readManifest} from './manifest'
+grab {digest, readInput, revision} from './source'
+grab {isDeepStrictEqual} from 'node:util'
+
+# Parse the dependency manifests without evaluating package entry points.
+readJson = (buffer, label) ->
+  attempt
+    value = JSON.parse buffer.toString 'utf8'
+    unless value and typeof value is 'object' and not Array.isArray value
+      panic make Error 'Object expected'
+    value
+  onFail issue
+    panic make Error "Invalid JSON object in #{label}"
+
+# A lockfile should be portable to a machine with no developer checkouts.
+checkPackages = (pkg, lock) ->
+  unless lock.lockfileVersion is 3 and lock.packages?[''] and pkg.name is lock.packages[''].name
+    panic make Error 'Regenerate package-lock.json with npm using lockfile version 3'
+  forEvery key in ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies']
+    group = pkg[key] orElse {}
+    unless isDeepStrictEqual group, lock.packages[''][key] orElse {}
+      panic make Error "package-lock.json disagrees with #{key}"
+    forEvery dep in Object.values group
+      unless typeof dep is 'string' and /^[0-9~^*<>=]/.test(dep) and not /[:\/\\]/.test dep
+        panic make Error 'Use registry dependencies instead of local or external sources'
+  forEvery [name, item] in Object.entries(lock.packages) when name
+    unless name.startsWith('node_modules/') and not item.link and /^https:\/\/registry\.npmjs\.org\/[^?#]+\.tgz$/.test(item.resolved) and /^sha512-[A-Za-z0-9+\/]{86}==$/.test item.integrity
+      panic make Error 'Lockfile requires registry tarballs with SHA-512 integrity'
+  versions = {}
+  forEvery key in ['mambascript', '@codecomeup/wardell', '@codecomeup/kofu', 'pg']
+    version = pkg.dependencies?[key]
+    unless typeof version is 'string' and /^\d+\.\d+\.\d+$/.test(version) and version is lock.packages["node_modules/#{key}"]?.version
+      panic make Error "Pin #{key} to its exact installed version and refresh the lockfile"
+    versions[key] = version
+  forEvery name in ['build', 'start', 'test', 'smoke']
+    unless typeof pkg.scripts?[name] is 'string' and pkg.scripts[name].trim()
+      panic make Error "Add scripts.#{name} to package.json"
+  unless pkg.engines?.node is '24.x'
+    panic make Error 'Set engines.node to 24.x to match node@24'
+  versions
+
+# Cache one successful parse by content. Keep the null-prototype records
+# created by decode, and never give a caller the cache's arrays or objects.
+# A new inventory, Git snapshot and fingerprint are still checked every time.
+copyValue = (value) ->
+  return value.map copyValue if Array.isArray value
+  return value unless typeof value is 'object'
+  result = Object.create null
+  result[key] = copyValue value[key] forEvery key in Object.keys value
+  result
+
+lastConfig = nothing
+configuration = (bytes) ->
+  key = digest bytes
+  if lastConfig and lastConfig.key is key
+    return copyValue lastConfig.value
+  value = readManifest bytes.toString('utf8')
+  lastConfig = {key, value: copyValue(value)}
+  value
+
+# Keep only the four verified version strings and the two content hashes.
+# A lockfile-only edit must invalidate the result even with an unchanged HEAD.
+lastPins = nothing
+pins = (pkg, manifest, lock) ->
+  key = digest(manifest) + digest(lock)
+  if lastPins and lastPins.key is key
+    return Object.assign {}, lastPins.versions
+  versions = checkPackages pkg, readJson(lock, 'package-lock.json')
+  lastPins = {key, versions: Object.assign({}, versions)}
+  versions
+
+# Version references are non-secret inventory, not values or hashes of secrets.
+# A missing reference must stop a plan without revealing any provided values.
+references = (config, inventory) ->
+  versions = Object.create null
+  absent = []
+  forEvery name in config.production.secrets
+    version = inventory[name]
+    if Number.isSafeInteger(version) and version > 0
+      versions[name] = version
+    otherwise
+      absent.push name
+  if absent.length
+    panic make Error "Missing positive secret versions for #{absent.join ', '}. Supply --bindings with version numbers only"
+  forEvery key in Object.keys inventory
+    unless Object.hasOwn versions, key
+      panic make Error 'Unexpected binding. Only supply declared version numbers'
+  versions
+
+# Doctor collects independent issues so one run can identify several fixes.
+# Planning uses the same checked objects and requires a clean Git revision.
+inspect = (root, inventory, planning = no, runtime = process.versions.node, snapshot) ->
+  inputs = Object.create null
+  errors = []
+  take = (name) ->
+    inputs[name] = readInput root, name
+  attempt
+    config = configuration take('earvin.mamba')
+  onFail issue
+    errors.push issue.message
+  attempt
+    pkg = readJson take('package.json'), 'package.json'
+    versions = pins pkg, inputs['package.json'], take('package-lock.json')
+  onFail issue
+    errors.push issue.message
+  forEvery file in ['app.mamba', 'main.mamba', 'client.mamba', 'deploy/smoke.mamba']
+    attempt
+      unless take(file).length
+        panic make Error "#{file} is empty"
+    onFail issue
+      errors.push issue.message
+  if config
+    attempt
+      refs = references config, inventory
+    onFail issue
+      errors.push issue.message
+    if pkg and pkg.name isnt config.name
+      errors.push 'Manifest name must match package.json'
+    if runtime.split('.')[0] isnt '24'
+      errors.push 'Select Node 24 before planning'
+  if planning and not errors.length
+    attempt
+      source = revision root, inputs, config.production.branch, undefined, snapshot
+    onFail issue
+      errors.push issue.message
+  {errors, versions, config, inputs, refs, source}
+
+# Stable serialization makes --expect useful across machines and key insertion orders.
+plan = (root, inventory, expected, snapshot) ->
+  {errors, config, inputs, versions, refs, source} = inspect root, inventory, yes, process.versions.node, snapshot
+  panic make Error errors.join('\n') if errors.length
+  details =
+    format: 1
+    state: 'planned'
+    source: source
+    manifest: digest inputs['earvin.mamba']
+    lockfile: digest inputs['package-lock.json']
+    packages: versions
+    configuration: config
+    secretVersions: refs
+    operations: ['build', 'test', 'verify', 'stage', 'probe', 'await approval', 'switch', 'drain']
+  fingerprint = digest JSON.stringify details
+  if expected? and expected isnt fingerprint
+    panic make Error 'Plan changed. Review the new source, target and configuration before approval'
+  {fingerprint, details}
+
+share {plan, inspect, readJson, checkPackages}

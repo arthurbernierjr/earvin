@@ -1,0 +1,13 @@
+# users-service calls these two public endpoints through sendRequest.
+# Registration sends name, email and password. Login needs only the last
+# two fields. Both resolve to the signed token itself, which the service
+# stores before the form navigates to the order page.
+grab sendRequest from './send-request'
+
+BASE_URL = '/api/users'
+
+signUp = (userData) -> sendRequest BASE_URL, 'POST', userData
+
+login = (credentials) -> sendRequest "#{BASE_URL}/login", 'POST', credentials
+
+share {signUp, login}

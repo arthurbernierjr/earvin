@@ -1,0 +1,48 @@
+# A detached worker or proxy can outlive its original supervisor. Match the
+# Linux boot ID and process start tick alongside the PID, session leader and
+# account checks before trying to signal a process from an old checkpoint.
+# owner.stop takes an absolute performance clock deadline for escalation.
+# Directory recovery has a separate guard for the temporary prefix, resource
+# kind and six-character suffix generated during private startup.
+#
+# Only reattach to our own detached Linux process leaders. A PID alone may
+# already refer to another service after a crash or host restart.
+grab fs from 'node:fs'
+grab {join} from 'node:path'
+grab {tmpdir} from 'node:os'
+grab {setTimeout: sleep} from 'node:timers/promises'
+
+# The start tick is field 22. The command in parentheses can include spaces.
+identity = (pid) ->
+  attempt
+    path = "/proc/#{pid}"
+    stat = fs.readFileSync join(path, 'stat'), 'utf8'
+    fields = stat.slice(stat.lastIndexOf(')') + 2).split ' '
+    unless fields[0] is 'Z' or Number(fields[3]) isnt pid or fs.statSync(path).uid isnt process.getuid()
+      return fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim() + ':' + fields[19]
+  onFail
+    return nothing
+  nothing
+
+# Recovery can only clean Earvin's own private, generated scratch directories.
+directory = (folder, kind) ->
+  prefix = join tmpdir(), "earvin-#{kind}-"
+  unless folder.startsWith(prefix) and /^[A-Za-z0-9]{6}$/.test folder.slice(prefix.length)
+    panic make Error 'Unexpected recovery directory'
+  folder
+
+# Recheck identity at signal time. Never send a signal to a reused PID.
+owner = (pid, stamp) ->
+  alive = -> Boolean(stamp) and identity(pid) is stamp
+  kill = (signal) -> alive() and process.kill pid, signal
+  # An adopted process is no longer a Node child. Wait for actual exit,
+  # allowing the same shutdown grace as the original supervisor.
+  stop = (signal, limit) ->
+    if kill signal
+      until not alive() or performance.now() >= limit
+        waitForIt sleep 20
+      kill 'SIGKILL' if alive()
+    return
+  {pid, stamp, alive, kill, stop}
+
+share {identity, owner, directory}

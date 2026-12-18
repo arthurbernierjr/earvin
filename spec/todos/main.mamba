@@ -1,0 +1,12 @@
+# app.mamba loads pages from the compiled server bundle and supplies its
+# Todos repository once. Kofu creates a context for each request, resolving
+# the anonymous viewer in the same bundle that verified the session cookie.
+# Loaders and actions receive that viewerId even when the payload has no
+# identity fields. Only the resulting public task rows travel to the browser.
+grab {serve, anonymousViewer} from '@codecomeup/kofu/server'
+grab {routes} from './app/routes'
+
+pages = (todos) ->
+  context = (request) -> {todos, viewerId: anonymousViewer request}
+  serve {routes, context}
+share {pages}

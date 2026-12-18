@@ -1,0 +1,32 @@
+# Earvin runs this script against one candidate before it receives traffic.
+# Accept only its loopback origin with no trailing slash. Each request has
+# three seconds to reach the expected status without following a redirect.
+# Check Wardell readiness, Kofu markup and both asset types, then verify
+# that the menu denies an anonymous reader. No customer records are needed.
+grab assert from 'node:assert/strict'
+
+origin = process.env.EARVIN_CANDIDATE
+assert.match origin, /^http:\/\/127\.0\.0\.1:[0-9]+$/
+
+# Require the expected status directly. A redirect can hide a broken route.
+check = (path, expected) ->
+  response = waitForIt fetch origin + path,
+    redirect: 'manual'
+    signal: AbortSignal.timeout 3000
+  assert.equal response.status, expected, "#{path} returned #{response.status}"
+  response
+
+ready = waitForIt check '/_wardell/ready', 200
+status = waitForIt ready.json()
+assert.equal status.ready, yes
+page = waitForIt check '/', 200
+html = waitForIt page.text()
+assert.match html, /id=["']kofu["']/
+forEvery path in ['/client.js', '/client.css']
+  asset = waitForIt check path, 200
+  kind = if path is '/client.js' then /javascript/ otherwise /text\/css/
+  assert.match asset.headers.get('content-type'), kind
+  assert.ok (waitForIt asset.text()).trim().length > 0
+privateMenu = waitForIt check '/api/items', 401
+waitForIt privateMenu.text()
+present 'Cafe ready. Page, assets and menu authorization passed.'

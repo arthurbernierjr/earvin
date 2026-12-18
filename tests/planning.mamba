@@ -1,0 +1,391 @@
+# Acceptance tests for the phase 1 CLI, parser, source identity and release graph.
+# Start with the actual Goat Cafe manifest and vary one rule at a time.
+# Scratch repositories let the tests move refs, edit the index and change
+# files mid-read. A reusable approval requires the reviewed source and
+# binding versions even when Git metadata is cached. Doctor and plan must
+# leave the checkout untouched and never run the application.
+grab {test} from 'node:test'
+grab assert from 'node:assert/strict'
+grab fs from 'node:fs'
+grab {join} from 'node:path'
+grab {withProject, refs, bindings} from './fixture'
+grab {readManifest} from '../dist/engine/manifest'
+grab {advance} from '../dist/engine/lifecycle'
+grab {plan, inspect} from '../dist/engine/plan'
+grab {digest, readInput, revision} from '../dist/engine/source'
+
+original = fs.readFileSync join(__dirname, '../spec/goat-cafe/earvin.mamba'), 'utf8'
+# Ensure diagnostics report original lines and do not repeat a supplied literal.
+test 'Read the real cafe as data and reject a duplicate at its second occurrence', ->
+  config = readManifest original
+  assert.equal config.rollout.consecutivePasses, 3
+  assert.equal config.production.environment.WARDELL_KOFU, 'yes'
+  duplicate = original.replace "  runtime:", "  name: 'private-value'\n  runtime:"
+  assert.throws (-> readManifest duplicate), /earvin.mamba:4:3 .*Duplicate field name/
+
+# Cover both top-level structure and leaf values. Unknown fields never enter plans.
+invalid = [
+  ["'node@24'", "'node@22'"]
+  ["'node@24'", "process.env.RUNTIME"]
+  ["'goat-cafe'", "'Bad Name'"]
+  ["'goat-cafe'", '"#{1 + 1}"']
+  ['3\n', '2 + 1\n']
+  ['consecutivePasses: 3', 'consecutivePasses: 0']
+  ['keepReleases: 5', 'keepReleases: 51']
+  ['drainSeconds: 30', 'drainSeconds: yes']
+  ['schema:', 'unknown:']
+  ['schema:', '__proto__:']
+  ['schema:', 'constructor:']
+  ['  runtime:', '  newField: 1\n  runtime:']
+  ["'main'", "'feature/../branch'"]
+  ['https://', 'http://']
+  ['https://', 'https://user@']
+  ['goat.codedysseus.example', 'single']
+  ['goat.codedysseus.example', 'host..example']
+  ['goat.codedysseus.example', '127.1234']
+  ['goat.codedysseus.example', '999.999.999.999']
+  ["'SECRET', ", '']
+  ["'SECRET',", "'SECRET', 'SECRET',"]
+  ["'SECRET',", "'SECRET', 'MONGO_URI',"]
+  ["'SECRET',", 'makeKey(),']
+  ["'SECRET',", "'bad value',"]
+  ["['POSTGRES_URI', 'SECRET', 'KOFU_SESSION_KEY']", "'POSTGRES_URI'"]
+  ["    schema: 'cafe-v1'", '']
+  ['share cafe', 'share other']
+  ['share cafe', 'share cafe\npresent 1']
+  ['cafe =', 'present 1\ncafe =']
+  ['build:', 'build: 2\n  extra:']
+  ['cafe =', 'cafe = [']
+]
+# Name each mutation individually to surface an accidental parser relaxation.
+rejectCase = (pair, index) ->
+  test "Manifest rejection #{index + 1} · #{pair[0]} → #{pair[1]}", ->
+    changed = original.replace pair[0], pair[1]
+    assert.notEqual changed, original
+    assert.throws (-> readManifest changed), /earvin.mamba:\d+:\d+/
+rejectCase pair, index forEvery pair, index in invalid
+
+# Bound the amount of work requested of the parser.
+test 'Reject empty and oversized configuration files', ->
+  assert.throws (-> readManifest ''), /earvin.mamba/
+  assert.throws (-> readManifest ' '.repeat(65537)), /64 KiB/
+
+# Initialization creates just one file and never overwrites existing work.
+test 'Generate a manifest, preserve it on re-init and diagnose option errors', ->
+  withProject ({root, run}) ->
+    path = join root, 'earvin.mamba'
+    fs.unlinkSync path
+    assert.match run(['--help']), /earvin init/
+    assert.match run(['init', '--branch', 'main', '--dir', root, '--server', 'trial', '--origin', 'https://test.example']), /Created/
+    first = fs.readFileSync path, 'utf8'
+    assert.equal readManifest(first).production.server, 'trial'
+    assert.match run(['init'], 1), /already exists/
+    assert.equal fs.readFileSync(path, 'utf8'), first
+    assert.match run(['init', '--server', 'bad name'], 1), /Invalid/
+    assert.match run(['plan', '--expect'], 1), /Expected/
+    assert.match run(['plan', '--bad'], 1), /Unknown/
+    assert.match run(['plan', '--json', '--json'], 1), /duplicate/
+    assert.match run(['deploy'], 1), /Supported/
+    assert.match run(['doctor', '--bindings', 'absent.json'], 1), /regular JSON/
+    fs.writeFileSync join(root, 'package.json'), '{}'
+    assert.match run(['init'], 1), /dependencies/
+
+# Even a script with a visible side effect is never invoked by the planner.
+test 'Doctor and plan never execute package scripts or MambaScript expressions', ->
+  withProject ({root, run, commit}) ->
+    file = join root, 'package.json'
+    pkg = JSON.parse fs.readFileSync(file)
+    pkg.scripts.build = 'touch SHOULD-NOT-EXIST'
+    fs.writeFileSync file, JSON.stringify pkg
+    commit()
+    args = ['--bindings', bindings]
+    assert.match run(['doctor'].concat(args)), /passed/
+    assert.match run(['plan'].concat(args)), /Planned/
+    source = original.replace "'goat-cafe'", "require('node:fs').writeFileSync('SHOULD-NOT-EXIST', 'hidden-value')"
+    fs.writeFileSync join(root, 'earvin.mamba'), source
+    output = run ['doctor', '--json'].concat(args), 1
+    assert.equal JSON.parse(output).ok, no
+    assert.ok not output.includes 'hidden-value'
+    assert.ok not fs.existsSync join(root, 'SHOULD-NOT-EXIST')
+
+# Compare every file and the Git index before and after both read-only commands.
+test 'Reproduce a digest without mutating the tree, then invalidate stale approval', ->
+  withProject ({root, git, commit, run}) ->
+    signature = ->
+      files = fs.readdirSync(root, {recursive: yes}).sort()
+      files.map (name) ->
+        file = join root, name
+        if fs.statSync(file).isFile() then digest fs.readFileSync(file) otherwise name
+    before = signature()
+    flags = ['--json', '--bindings', bindings]
+    assert.ok JSON.parse(run(['doctor'].concat(flags))).ok
+    result = JSON.parse run ['plan'].concat(flags)
+    assert.equal result.details.source.head, git(['rev-parse', 'HEAD']).trim()
+    fingerprint = result.fingerprint
+    assert.deepEqual JSON.parse(run(['plan', '--expect', fingerprint].concat(flags))), result
+    assert.deepEqual signature(), before
+    assert.notEqual plan(root, Object.assign({}, refs, {SECRET: 2})).fingerprint, fingerprint
+    file = join root, 'earvin.mamba'
+    fs.writeFileSync file, original.replace 'cafe-01', 'cafe-02'
+    assert.throws (-> plan root, refs), /Working files/
+    git ['add', 'earvin.mamba']
+    assert.throws (-> plan root, refs), /staged/
+    commit()
+    assert.throws (-> plan root, refs, fingerprint), /Plan changed/
+    assert.notEqual plan(root, refs).fingerprint, fingerprint
+    git ['checkout', '-qb', 'other']
+    assert.throws (-> plan root, refs), /branch/
+
+# A consumer can edit the returned plan. No later doctor or build should
+# inherit that edit, and a changed lockfile must still fail before Git.
+test 'warm plans isolate nested routes, packages and lockfile validation', ->
+  withProject ({root}) ->
+    first = plan root, refs
+    first.details.configuration.routes.pages.push '/foreign'
+    first.details.configuration.production.environment.NODE_ENV = 'development'
+    first.details.packages.pg = '0.0.0'
+    next = plan root, refs
+    assert.equal next.fingerprint, first.fingerprint
+    assert.equal Object.getPrototypeOf(next.details.configuration.production), nothing
+    assert.deepEqual next.details.configuration.routes.pages, ['/', '/orders', '/orders/new']
+    path = join root, 'package-lock.json'
+    lock = JSON.parse fs.readFileSync path
+    lock.packages['node_modules/pg'].version = '0.0.0'
+    fs.writeFileSync path, JSON.stringify lock
+    assert.throws (-> plan root, refs), /Pin pg/
+
+# A binding version is public metadata. Do not serialize user-provided secrets.
+test 'No credential values, duplicate origins or missing keys in a plan', ->
+  withProject ({root, run}) ->
+    assert.match run(['doctor'], 1), /POSTGRES_URI/
+    assert.match run(['plan', '--json'], 1), /KOFU_SESSION_KEY/
+    assert.throws (-> plan root, Object.assign({}, refs, {KOFU_ORIGIN: 1})), /Unexpected/
+    file = join root, 'private.json'
+    fs.writeFileSync file, JSON.stringify SECRET: 'hidden-value'
+    assert.ok not run(['plan', '--bindings', file], 1).includes 'hidden-value'
+
+# Prevent a checkout from silently importing a different tree or publishing keys.
+test 'Reject untracked, linked, private and missing source inputs', ->
+  withProject ({root, commit}) ->
+    file = join root, 'extra'
+    fs.writeFileSync file, 'extra'
+    assert.throws (-> plan root, refs), /untracked/
+    fs.unlinkSync file
+    fs.symlinkSync 'app.mamba', file
+    commit()
+    assert.throws (-> plan root, refs), /Git entry/
+    fs.unlinkSync file
+    fs.writeFileSync join(root, 'data.pem'), 'fixture'
+    commit()
+    assert.throws (-> plan root, refs), /private/
+    fs.unlinkSync join(root, 'app.mamba')
+    assert.throws (-> plan root, refs), /Missing or unsafe/
+    fs.writeFileSync join(root, 'app.mamba'), ''
+    assert.throws (-> plan root, refs), /empty/
+    assert.throws (-> readInput root, 'app'), /unsafe/
+
+# Fail before a package manager could resolve a checkout or a mutable remote.
+test 'Check lockfile integrity, exact pins, build scripts and Node runtime', ->
+  withProject ({root}) ->
+    packageFile = join root, 'package.json'
+    lockFile = join root, 'package-lock.json'
+    pkg = JSON.parse fs.readFileSync packageFile
+    lock = JSON.parse fs.readFileSync lockFile
+    check = (reason) ->
+      fs.writeFileSync packageFile, JSON.stringify pkg
+      fs.writeFileSync lockFile, JSON.stringify lock
+      assert.match inspect(root, refs).errors.join(' '), reason
+    pkg.name = lock.packages[''].name = 'wrong'
+    check /Manifest name/
+    pkg.engines.node = '18.x'
+    check /engines/
+    pkg.scripts.test = ''
+    check /scripts.test/
+    pkg.dependencies.pg = '^8.23.1'
+    check /disagrees/
+    lock.packages[''].dependencies.pg = '^8.23.1'
+    check /Pin pg/
+    lock.packages['node_modules/pg'].resolved = 'file:../pg'
+    check /tarballs/
+    pkg.dependencies.pg = lock.packages[''].dependencies.pg = 'file:../pg'
+    check /registry dependencies/
+    lock.lockfileVersion = 2
+    check /Regenerate/
+    fs.writeFileSync lockFile, 'null'
+    assert.match inspect(root, refs).errors.join(' '), /Invalid JSON/
+
+# This is the state contract for later phases, not a deployment implementation.
+test 'No direct promotion and no reuse of an approval for another plan', ->
+  fingerprint = digest 'first'
+  initial = state: 'planned', fingerprint: fingerprint
+  assert.throws (-> advance initial, 'active', fingerprint), /transition/
+  assert.throws (-> advance initial, 'building', digest('second')), /fingerprint/
+  release = initial
+  forEvery name in ['building','verified','staging','ready','approved','switching','checking','draining','active','retained']
+    release = advance release, name, fingerprint
+  assert.equal release.state, 'retained'
+  assert.equal advance(advance(initial, 'building', fingerprint), 'rejected', fingerprint).state, 'rejected'
+
+# Catch non-object roots, missing assignments, malformed keys and missing shares.
+test 'Incomplete and unsupported top-level manifests have source locations', ->
+  forEvery snippet in ['a = 1\nshare a', 'a = {}\nshare a', 'a = {1: 2}\nshare a', 'a = {}']
+    assert.throws (-> readManifest snippet), /earvin.mamba:/
+
+# Gitless projects can be diagnosed, but cannot yield a pinned plan.
+test 'Reject an unborn or detached HEAD, and reject oversized tracked files', ->
+  withProject ({root, git}) ->
+    git ['checkout', '--quiet', '--orphan', 'unborn']
+    assert.throws (-> revision root, {}, 'unborn'), /committed HEAD/
+    git ['checkout', '--quiet', 'main']
+    git ['checkout', '--quiet', '--detach']
+    assert.throws (-> plan root, refs), /committed HEAD/
+    git ['checkout', '--quiet', 'main']
+    fs.truncateSync join(root, 'app.mamba'), 33554433
+    assert.throws (-> revision root, {}, 'main'), /32 MiB/
+    fs.truncateSync join(root, 'earvin.mamba'), 65537
+    assert.throws (-> plan root, refs), /file size/
+
+# Exercise Git's second object format, even inside projects with SHA-1 defaults.
+test 'Plan against a SHA-256 object store', ->
+  verify = ({root}) ->
+    assert.equal plan(root, refs).details.source.head.length, 64
+  withProject verify, 'sha256'
+
+# Advance HEAD between the two real Git reads to expose a mid-plan source change.
+test 'Reject a moving HEAD and ignored but required source files', ->
+  withProject ({root, git, commit}) ->
+    count = 0
+    change = (cwd, args) ->
+      if args[0] is 'rev-parse'
+        count += 1
+        git ['commit', '--quiet', '--allow-empty', '-m', 'Other work'] if count is 2
+      git args
+    assert.throws (-> revision root, {}, 'main', change), /HEAD changed/
+    git ['rm', '--cached', 'deploy/smoke.mamba']
+    fs.appendFileSync join(root, '.gitignore'), '\ndeploy/smoke.mamba\n'
+    commit()
+    assert.throws (-> plan root, refs), /Commit deploy/
+
+# Parse absent metadata and incomplete lock entries as validation errors.
+test 'Diagnose missing scripts, engines, dependencies and a different runtime', ->
+  withProject ({root, run}) ->
+    assert.match inspect(root, refs, no, '22.16.0').errors[0], /Node 24/
+    assert.match run(['doctor', '--bindings', root], 1), /regular JSON/
+    file = join root, 'package.json'
+    pkg = JSON.parse fs.readFileSync file
+    locked = join root, 'package-lock.json'
+    lock = JSON.parse fs.readFileSync locked
+    check = (match) ->
+      fs.writeFileSync file, JSON.stringify pkg
+      fs.writeFileSync locked, JSON.stringify lock
+      assert.match inspect(root, refs).errors.join(' '), match
+    thanos pkg.engines
+    check /engines/
+    thanos pkg.scripts
+    check /scripts/
+    thanos lock.packages['node_modules/pg']
+    check /Pin pg/
+    thanos pkg.dependencies
+    thanos lock.packages[''].dependencies
+    check /Pin mambascript/
+    thanos lock.packages
+    check /Regenerate/
+
+# Count Git calls, not elapsed time. A slow host must not produce a flaky
+# performance test. A same-commit checkout on another branch is still a change.
+test 'bind the full ref, staged tree and working files on cold and warm plans', ->
+  withProject ({root, git}) ->
+    calls = []
+    record = (cwd, args) ->
+      calls.push args[0]
+      git args
+    snapshot = make Map()
+    result = revision root, {}, 'main', record, snapshot
+    assert.deepEqual calls, ['rev-parse', 'ls-files', 'ls-tree', 'rev-parse']
+    # The commit tree is immutable. Read the index again and hash every
+    # working file anew, even after a caller has modified its own snapshot.
+    calls.length = 0
+    snapshot.get('app.mamba').fill 0
+    assert.deepEqual revision(root, {}, 'main', record, snapshot), result
+    assert.deepEqual calls, ['rev-parse', 'ls-files', 'rev-parse']
+    calls.length = 0
+    git ['commit', '--quiet', '--allow-empty', '-m', 'Advance the checked ref']
+    assert.notEqual revision(root, {}, 'main', record).head, result.head
+    assert.deepEqual calls, ['rev-parse', 'ls-files', 'ls-tree', 'rev-parse']
+    assert.equal result.files, snapshot.size
+    assert.equal result.folder, ''
+    assert.equal revision(join(root, 'deploy'), {}, 'main').folder, 'deploy/'
+    assert.deepEqual snapshot.get('app.mamba'), fs.readFileSync join(root,'app.mamba')
+    plan root, refs
+    git ['update-index','--assume-unchanged','app.mamba']
+    fs.appendFileSync join(root,'app.mamba'), '\n# local edit'
+    assert.throws (-> plan root, refs), /Working files/
+    fs.writeFileSync join(root,'app.mamba'), snapshot.get('app.mamba')
+    git ['update-index','--no-assume-unchanged','app.mamba']
+    # Staged-only additions and removals cannot hide behind a clean working copy.
+    extra = join root, 'space in name'
+    fs.writeFileSync extra, 'addition'
+    git ['add','--','space in name']
+    fs.unlinkSync extra
+    assert.throws (-> plan root, refs), /staged/
+    git ['restore','--staged','--','space in name']
+    git ['update-index','--chmod=+x','app.mamba']
+    assert.throws (-> plan root, refs), /staged/
+    git ['restore','--staged','--','app.mamba']
+    swap = (cwd, args) ->
+      git ['checkout','-qb','another'] if args[0] is 'ls-tree'
+      git args
+    assert.throws (-> revision root, {}, 'main', swap), /HEAD changed/
+
+# The opening branch is a hint for both fresh and warm plans. Git checks the
+# closing identity even if the working files are identical across commits.
+test 'root plans notice changed branches, packed refs and commits during a warm scan', (t) ->
+  withProject ({root,git}) ->
+    first = plan root, refs
+    calls = []
+    read = fs.readFileSync
+    observe = t.mock.method fs, 'readFileSync', (name,args...) ->
+      calls.push name
+      read name,args...
+    assert.equal plan(root,refs).fingerprint, first.fingerprint
+    assert.ok calls.includes join(root,'.git/refs/heads/main')
+    observe.mock.restore()
+    git ['checkout','-qb','peer']
+    assert.throws (-> plan root, refs), /branch/
+    git ['checkout','-q','main']
+    git ['pack-refs','--all']
+    assert.equal plan(root,refs).fingerprint, first.fingerprint
+    git ['commit','--allow-empty','-qm','New commit']
+    second = plan root, refs
+    assert.notEqual second.fingerprint, first.fingerprint
+    moved = no
+    t.mock.method fs, 'readFileSync', (name,args...) ->
+      data = read name,args...
+      if not moved and name is join(root,'.git/refs/heads/main')
+        moved = yes
+        git ['commit','--allow-empty','-qm','Another commit']
+      data
+    assert.throws (-> plan root, refs), /HEAD changed/
+    assert.ok moved
+
+
+# Force malformed short reads without corrupting the actual repository.
+# Git remains the source of truth when the fast path cannot identify HEAD.
+test 'fallback handles unexpected ref lengths, malformed IDs and nested branches', (t) ->
+  withProject ({root, git}) ->
+    expected = plan(root, refs).fingerprint
+    name = join root, '.git/refs/heads/main'
+    read = fs.readFileSync
+    short = t.mock.method fs, 'readFileSync', (path,args...) ->
+      if path is name then 'z'.repeat(40) + '\n' otherwise read path,args...
+    assert.equal plan(root,refs).fingerprint, expected
+    short.mock.restore()
+    stat = fs.lstatSync
+    extra = t.mock.method fs, 'lstatSync', (path,args...) ->
+      info = stat path,args...
+      info.size += 1 if path is name
+      info
+    assert.equal plan(root,refs).fingerprint, expected
+    extra.mock.restore()
+    git ['checkout','-qb','release/next']
+    assert.equal revision(root,{},'release/next').head, git(['rev-parse','HEAD']).trim()

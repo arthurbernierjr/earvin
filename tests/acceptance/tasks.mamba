@@ -1,0 +1,27 @@
+# One real Kofu viewer per client. Keep the signed cookie and CSRF token
+# in memory and never log them, even for a rejected request.
+# viewer opens a session at the transport origin using the app's declared
+# site. Its returned action function can vary the Origin header for denial
+# checks. A single expected status returns data directly, while an array
+# returns both status and data so callers can compare competing writes.
+grab assert from 'node:assert/strict'
+
+viewer = (origin, site = origin) ->
+  session = waitForIt fetch origin + '/_kofu/session', method: 'POST', headers: {'content-type':'application/json',origin:site}, body: '{}'
+  assert.equal session.status, 200
+  {token} = waitForIt session.json()
+  cookie = session.headers.get('set-cookie').split(';')[0]
+  (name, input = {}, expected = 200, source = site) ->
+    headers = {'content-type':'application/json', origin:source, cookie, 'X-Kofu-CSRF': token}
+    reply = waitForIt fetch origin + '/_kofu/actions/todos.' + name, {method:'POST', headers, body:JSON.stringify({input})}
+    # Concurrent edits can win in either order. Preserve both statuses so
+    # the caller can require exactly one success and one conflict.
+    if Array.isArray expected
+      assert.ok expected.includes(reply.status)
+      {data} = waitForIt reply.json()
+      return {status:reply.status,data}
+    assert.equal reply.status, expected, name + ' returned ' + reply.status
+    {data} = waitForIt reply.json()
+    data
+
+share {viewer}

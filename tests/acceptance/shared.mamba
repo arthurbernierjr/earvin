@@ -1,0 +1,116 @@
+# One order, two independent releases, one persistent PostgreSQL cluster.
+# Only this disposable cluster receives test edits and price changes.
+# Drive both private ports directly. Race edits and checkouts across workers
+# while open browser carts keep their quoted prices. Replace the worker under
+# an existing origin, then restart both releases and the database. Compare
+# HTTP history with stored line items to prove that only one payment won.
+grab assert from 'node:assert/strict'
+grab {randomUUID} from 'node:crypto'
+grab {Client} from '../../spec/goat-cafe/node_modules/pg'
+grab {request, journey} from './contract'
+grab {browsers} from './browser'
+grab {twins} from './twins'
+
+cart = '/api/orders/cart'
+history = '/api/orders/history'
+
+# Verify the running server and both rendered and compiled Kofu assets.
+identify = (origin, revision, token) ->
+  response = waitForIt fetch origin + '/api/items', headers: Authorization: "Bearer #{token}"
+  assert.equal response.status, 200
+  assert.equal response.headers.get('x-cafe-build'), revision
+  assert.equal (waitForIt response.json()).length, 22
+  forEvery path in ['/', '/client.js']
+    asset = waitForIt fetch origin + path
+    assert.ok (waitForIt asset.text()).includes revision
+
+# Send both requests before awaiting either response. The returned HTTP
+# statuses and database row count must agree about the single winner.
+pay = (origin, token) ->
+  response = waitForIt fetch origin + cart + '/checkout', method: 'POST', headers: Authorization: "Bearer #{token}"
+  waitForIt response.json()
+  response.status
+
+# Use fresh SQL connections so none survives the deliberate database restart.
+sql = (env, text, params = []) ->
+  client = make Client connectionString: env.POSTGRES_URI
+  attempt
+    waitForIt client.connect()
+    (waitForIt client.query text, params).rows
+  regardless
+    waitForIt client.end()
+
+# Ann retains her original quote when another release edits the same cart.
+# Bob sees the new price, but no part of Ann's order history.
+shared = ({left, right, replace, restart, env}) ->
+  a = request left
+  b = request right
+  signup = (call, name) -> call 'POST', '/api/users', 200, nothing, {name, email: "#{randomUUID()}@example.com", password: randomUUID()}
+  ann = waitForIt signup a, 'Ann'
+  bob = waitForIt signup b, 'Bob'
+  waitForIt identify left, 'r042', ann
+  waitForIt identify right, 'r044', ann
+  expiration = waitForIt a 'GET', '/api/users/check-token', 200, ann
+  assert.equal waitForIt b('GET', '/api/users/check-token', 200, ann), expiration
+  items = waitForIt a 'GET', '/api/items', 200, ann
+  burger = items[0]._id
+  taco = _.find(items, (item) -> item.name is 'Taco')._id
+  add = (call, id, who) -> call 'POST', "#{cart}/items/#{id}", 200, who
+  first = waitForIt add a, burger, ann
+  assert.deepEqual waitForIt b('GET', cart, 200, ann), first
+  assert.notEqual (waitForIt a 'GET', cart, 200, bob)._id, first._id
+  waitForIt Promise.all [add(a, burger, ann), add(b, taco, ann)]
+  quoted = waitForIt b 'GET', cart, 200, ann
+  assert.equal quoted._id, first._id
+  assert.equal quoted.totalQty, 3
+  assert.equal quoted.orderTotal, 13.85
+  assert.deepEqual waitForIt a('GET', cart, 200, ann), quoted
+  present 'PASS r042 and r044 share the same cart, bearer token and two concurrent edits'
+
+  # Both versions must independently satisfy the full route contract before
+  # changing the live price, which deliberately differs from the fixture.
+  waitForIt journey left, 'wardell'
+  waitForIt journey right, 'wardell'
+  present 'PASS all ten routes on both signed versions sharing one store'
+  beforeCheckout = ->
+    updates = waitForIt sql env, 'UPDATE public."wardell_Item" SET "priceCents"=800, "__v"="__v"+1 WHERE "_id"=$1 RETURNING "_id"', [burger]
+    assert.equal updates.length, 1
+    # A menu read started after the commit must see the new price on both
+    # releases, even if several customers ask on the same turn.
+    checkPrice = (client, who) ->
+      dishes = waitForIt client 'GET', '/api/items', 200, who
+      assert.equal dishes.length, 22
+      assert.equal dishes[0]._id, burger
+      assert.equal dishes[0].price, 8
+    waitForIt Promise.all [checkPrice(a, ann), checkPrice(b, bob), checkPrice(a, bob), checkPrice(b, ann)]
+    present 'PASS both live menus reflect the committed price before either worker restarts'
+    assert.deepEqual waitForIt b('GET', cart, 200, ann), quoted
+    assert.equal (waitForIt add b, burger, bob).orderTotal, 8
+    statuses = waitForIt Promise.all [pay(left, ann), pay(right, ann)]
+    assert.deepEqual statuses.sort(), [200, 409]
+    waitForIt replace()
+    waitForIt identify left, 'r044', ann
+    present 'PASS one 200, one 409 across workers. Open browser carts now use r044.'
+
+  waitForIt browsers left, restart, 'shared', beforeCheckout
+  waitForIt identify left, 'r042', ann
+  waitForIt identify right, 'r044', ann
+  forEvery call in [a, b]
+    assert.equal waitForIt call('GET', '/api/users/check-token', 200, ann), expiration
+    records = waitForIt call 'GET', history, 200, ann
+    assert.equal records.length, 1
+    assert.equal records[0]._id, first._id
+    assert.equal records[0].user, first.user
+    assert.equal records[0].orderTotal, 13.85
+    assert.deepEqual records[0].lineItems, quoted.lineItems
+    assert.deepEqual waitForIt call('GET', history, 200, bob), []
+    assert.equal (waitForIt call 'GET', cart, 200, bob).orderTotal, 8
+    assert.equal (waitForIt call 'GET', "/api/items/#{burger}", 200, ann).price, 8
+  rows = waitForIt sql env, 'SELECT "_id", "lineItems" FROM public."wardell_Order" WHERE "user"=$1 AND "isPaid"', [first.user]
+  assert.equal rows.length, 1
+  assert.equal rows[0]._id, first._id
+  total = (sum, line) -> sum + line.qty * line.item.priceCents
+  assert.equal _.reduce(rows[0].lineItems, total, 0), 1385
+  present 'PASS database restart · one paid $13.85 receipt, isolated accounts and $8 live burger'
+
+waitForIt twins shared

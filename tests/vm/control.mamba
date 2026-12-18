@@ -1,0 +1,27 @@
+# The local Unix channel is the hypervisor console for test-only faults.
+# No administrative operations are added to Earvin's network protocol.
+# owner opens the RUN directory's control socket for a single action.
+# Ignore unrelated console lines until guest.mamba acknowledges that exact
+# action. A disconnect or an idle socket fails the host's pending check.
+grab {connect} from 'node:net'
+grab {once} from 'node:events'
+grab {join} from 'node:path'
+grab {createInterface} from 'node:readline'
+
+owner = (folder, action) ->
+  socket = connect join(folder, 'control')
+  socket.setTimeout 20000, -> socket.destroy make Error 'Guest console timeout'
+  attempt
+    waitForIt once socket, 'connect'
+    lines = createInterface input: socket
+    next = lines[Symbol.asyncIterator]()
+    socket.write action + '\n'
+    until no
+      {value, done} = waitForIt next.next()
+      panic make Error 'Guest disconnected' if done
+      break if value is 'DONE-' + action
+  regardless
+    socket.destroy()
+  return
+
+share {owner}

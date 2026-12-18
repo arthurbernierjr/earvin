@@ -1,0 +1,19 @@
+# createCafe registers this function for explicit seeding and runs it on
+# boot for a temporary store. Each category upsert supplies the ID needed
+# for its dishes. Repeating the seed updates rank, emoji and price for
+# matching names. A rename or move can create a new item because this
+# routine leaves unlisted dishes, accounts and order snapshots untouched.
+grab Category from '../models/Category.mamba'
+grab Item from '../models/Item.mamba'
+grab menu from './menu.mamba'
+
+# Populate the sample menu and its category references before serving customers.
+seed = ->
+  forEvery [label, rank, dishes] in menu
+    group = waitForIt Category.upsert {name: label}, {sortOrder: rank}
+    forEvery [name, emoji, priceCents] in dishes
+      key = name: name, category: group._id
+      waitForIt Item.upsert key, {emoji, priceCents}
+  present 'Goat Cafe menu ready.'
+
+share seed

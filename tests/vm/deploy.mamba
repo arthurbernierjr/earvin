@@ -1,0 +1,120 @@
+# Host side of the isolated systemd VM test. Only the hypervisor console
+# can inject disk pressure, rotate access or restart guest services.
+# Read the run directory and signed bundle from argv[2] and argv[3].
+# Enroll through the forwarded TLS agent and check the cafe and neighboring
+# site during failed uploads, promotion, rollback and resume. Leave the
+# second ticket unused until its real expiry, then revoke the paired profile
+# and verify that the public sites still answer.
+grab assert from 'node:assert/strict'
+grab fs from 'node:fs'
+grab https from 'node:https'
+grab {join} from 'node:path'
+grab timers from 'node:timers/promises'
+sleep = timers.setTimeout
+grab {remote, enroll} from '../../dist/engine/remote'
+grab {journey, request} from '../acceptance/contract'
+grab {browsers} from '../acceptance/browser'
+grab {owner} from './control'
+
+folder = process.argv[2]
+bundle = process.argv[3]
+profile = join folder, 'profile'
+origin = 'http://127.0.0.1:39080'
+command = (action, args = []) -> remote profile, action, args
+sibling = ->
+  reply = waitForIt fetch 'http://127.0.0.1:39090/'
+  assert.equal reply.status, 200
+  assert.equal waitForIt reply.text(), 'separate-site\n'
+live = (digest) ->
+  {state, observed, staged} = waitForIt command 'status'
+  assert.equal state, 'active'
+  assert.equal observed, digest
+  assert.equal staged, nothing
+  assert.ok (waitForIt (waitForIt fetch origin).text()).includes digest
+  waitForIt sibling()
+release = (id) ->
+  {digest, provenance} = JSON.parse fs.readFileSync join(bundle, id + '.json')
+  [join(bundle, id + '.earvin'), provenance.plan, digest, id]
+a = release 'r042'
+b = release 'r044'
+bad = release 'r043'
+
+# Drop an authenticated connection before the declared archive is complete.
+interrupt = ->
+  {url, cert, token} = JSON.parse fs.readFileSync profile
+  bytes = fs.readFileSync b[0]
+  path = '/stage/' + b.slice(1).join('/')
+  req = https.request url + path, {ca: cert, method: 'POST', headers: {authorization: 'Bearer ' + token, 'content-length': bytes.length}}
+  {resolve, reject, promise} = Promise.withResolvers()
+  req.on 'error', reject
+  req.write bytes.subarray(0, 4096), resolve
+  waitForIt promise
+  waitForIt sleep 100
+  waitForIt assert.rejects command('status'), /busy/
+  req.destroy()
+  waitForIt sleep 250
+
+switchNow = ->
+  waitForIt command 'stage', b.slice()
+  waitForIt command 'approve', b.slice(2)
+  waitForIt live b[2]
+  waitForIt journey origin, 'wardell'
+  present 'PASS r044 · complete API through guest NGINX'
+restore = ->
+  waitForIt owner folder, 'price'
+  plan = waitForIt command 'rollback', [a[2]]
+  assert.equal plan.digest, a[2]
+  waitForIt command 'confirm', [plan.approval]
+  waitForIt live a[2]
+reboot = ->
+  waitForIt owner folder, 'restart'
+  forEvery i in [0...60]
+    waitForIt sleep 250
+    attempt
+      status = waitForIt command 'status'
+      break if status.state is 'idle'
+    onFail
+      continue
+  plan = waitForIt command 'resume'
+  assert.equal plan.digest, a[2]
+  waitForIt command 'confirm', [plan.approval]
+  waitForIt live a[2]
+
+waitForIt sibling()
+waitForIt owner folder, 'check'
+unless fs.existsSync profile
+  waitForIt enroll join(folder, 'invite'), profile
+waitForIt assert.rejects enroll(join(folder, 'invite'), join(folder, 'duplicate')), /already used/
+if (waitForIt command 'preflight').state is 'idle'
+  waitForIt command 'stage', a.slice()
+  waitForIt command 'approve', a.slice(2)
+waitForIt live a[2]
+waitForIt interrupt()
+waitForIt live a[2]
+waitForIt assert.rejects command('stage', [b[0], b[1], a[2], 'wrong']), /refused/
+waitForIt assert.rejects command('stage', bad.slice()), /refused/
+waitForIt live a[2]
+present 'PASS interrupted upload, wrong digest and failed readiness'
+waitForIt owner folder, 'low'
+attempt
+  waitForIt assert.rejects command('preflight'), /Insufficient/
+  waitForIt assert.rejects command('stage', b.slice()), /Insufficient/
+  waitForIt live a[2]
+regardless
+  waitForIt owner folder, 'free'
+present 'PASS disk pressure, unchanged cafe and neighboring site'
+user = waitForIt journey origin, 'wardell'
+present 'PASS r042 · complete API through guest NGINX'
+waitForIt browsers origin, restore, 'remote', switchNow, {from: a[2], to: b[2], orders: [], reboot}
+menu = waitForIt request(origin) 'GET', '/api/items', 200, user.token
+assert.equal _.find(menu, (item) -> item.name is 'Hamburger').price, 8
+ticket = join folder, 'expired'
+expires = JSON.parse(fs.readFileSync ticket).expires
+waitForIt sleep Math.max(0, expires - Date.now() + 1500)
+waitForIt assert.rejects enroll(ticket, join(folder, 'late')), /expired/
+waitForIt live a[2]
+waitForIt owner folder, 'revoke'
+waitForIt assert.rejects command('stage', b.slice()), /denied/
+assert.ok (waitForIt (waitForIt fetch origin).text()).includes a[2]
+waitForIt sibling()
+present 'PASS guest service and PostgreSQL restart, current menu, expiry, revocation and isolation'

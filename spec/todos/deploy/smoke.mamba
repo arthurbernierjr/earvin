@@ -1,0 +1,12 @@
+# Earvin runs npm run smoke against the candidate's loopback address.
+# Fetch the filtered page without running browser scripts to check server
+# rendering. The next request deliberately carries no cookie or body.
+# A 403 shows the action rejected the request before validating a title.
+# Neither probe follows redirects to another service.
+grab assert from 'node:assert/strict'
+origin = process.env.EARVIN_CANDIDATE
+assert.match origin, /^http:\/\/127\.0\.0\.1:[0-9]+$/
+page = waitForIt fetch origin + '/tasks/active', redirect: 'error'
+assert.match waitForIt page.text(), /My tasks/
+reply = waitForIt fetch origin + '/_kofu/actions/todos.addTodo', method: 'POST', redirect: 'error'
+assert.equal reply.status, 403

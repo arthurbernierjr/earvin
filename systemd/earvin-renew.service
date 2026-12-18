@@ -1,0 +1,33 @@
+# Run the entire site inventory once as earvin-edge. Set EARVIN_ACME_EMAIL
+# and EARVIN_ACCEPT_TERMS in /etc/earvin/edge.env after reviewing the CA
+# terms. A host with a valid certificate can still need a route reload.
+#
+# The command shares its directory lock with manual renewals. A deployment
+# can switch releases independently, so the command rechecks the generation,
+# digest and routes during activation. If the journal reports a failed release
+# recheck, verify the active host with domain status before retrying. Other
+# hosts in the sweep may already have renewed successfully.
+
+[Unit]
+Description=Check Earvin DNS and renew application certificates when due
+Requires=earvin-edge.service
+After=network-online.target earvin-edge.service earvin-receiver.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=earvin-edge
+Group=earvin-edge
+StateDirectory=earvin-edge
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+EnvironmentFile=/etc/earvin/edge.env
+ExecStart=/usr/local/bin/node /opt/earvin/dist/cli/earvin.js domain renew /var/lib/earvin-edge/site
+TimeoutStartSec=65min

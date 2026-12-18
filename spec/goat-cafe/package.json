@@ -1,0 +1,18 @@
+{
+  "name": "goat-cafe",
+  "private": true,
+  "engines": { "node": "24.x" },
+  "dependencies": {
+    "@codecomeup/kofu": "2.0.4",
+    "@codecomeup/wardell": "2.0.4",
+    "mambascript": "2.0.4",
+    "pg": "8.23.1"
+  },
+  "scripts": {
+    "build": "wardell build",
+    "test": "wardell test tests",
+    "start": "wardell start --app app.mamba",
+    "seed": "wardell seed --app app.mamba",
+    "smoke": "mamba --strict deploy/smoke.mamba"
+  }
+}

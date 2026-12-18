@@ -1,0 +1,77 @@
+# candidate starts the boot entry for an application or database task.
+# probes starts the release's own MambaScript executable for its smoke check.
+# Each fork gets a caller-selected environment and the same loopback preload.
+# The handle separates immediate loss notification from the final exit code.
+# stop shares one grace timer between callers and targets the detached group,
+# including helpers that might otherwise keep the child's output pipes open.
+#
+# One application or smoke script per process group. Only Earvin's supervisor
+# emits diagnostic text. Child output may contain credentials or customer data.
+grab {fork} from 'node:child_process'
+grab {join} from 'node:path'
+
+# Keep bounded evidence of both output streams without trusting their contents.
+# Example: log.record 'app', 'stderr', data. No incomplete lines can leak.
+journal = ->
+  entries = []
+  record = (role, stream, bytes) ->
+    text = bytes.toString().trim()
+    message = 'Output withheld'
+    if /^Wardell listening at http:\/\/127\.0\.0\.1:\d+$/.test text
+      message = 'Wardell bound the private listener'
+    entries.push {role, stream, bytes: bytes.length, message}
+    entries.shift() if entries.length > 64
+  snapshot = -> entries.slice()
+  {record, snapshot}
+
+# Signal only the group created by fork(detached). The last process might
+# already be gone, e.g. a successful smoke check with no descendants.
+signalGroup = (pid, signal) ->
+  attempt
+    process.kill -pid, signal
+  onFail issue
+    panic issue unless issue.code is 'ESRCH'
+
+# Use the signed installation's actual executable. Never run a project shell
+# or inherit the operator's environment, node options or command-line flags.
+worker = (root, role, env, log, task = {}) ->
+  if role is 'smoke'
+    entry = join root, 'node_modules/.bin/mamba'
+    args = ['--strict', 'deploy/smoke.mamba']
+  otherwise
+    entry = join __dirname, 'boot.js'
+    args = [JSON.stringify task]
+  child = fork entry, args,
+    cwd: root
+    env: env
+    detached: yes
+    silent: yes
+    execArgv: ['--require', join(__dirname, 'loopback.js')]
+  child.stdin.end()
+  child.stdout.on 'data', (bytes) -> log.record role, 'stdout', bytes
+  child.stderr.on 'data', (bytes) -> log.record role, 'stderr', bytes
+  # Reap descendants even if the process leader exits first. Waiting for
+  # close alone could hang when a helper retains the output pipes.
+  lost = make AbortController()
+  done = make Promise (resolve) ->
+    finish = (code) ->
+      lost.abort()
+      signalGroup child.pid, 'SIGKILL' if child.pid
+      resolve code
+    child.once 'exit', finish
+    child.once 'error', -> finish -1
+  # Supervised releases pass their signed drain budget plus cleanup time.
+  # Overlapping callers await the same exit.
+  closing = nothing
+  stop = (grace = 6500) ->
+    return done if lost.signal.aborted
+    unless closing
+      signalGroup child.pid, 'SIGTERM'
+      force = -> signalGroup child.pid, 'SIGKILL'
+      timer = setTimeout force, grace
+      closing = done.finally -> clearTimeout timer
+    closing
+  stopping = -> closing isnt nothing
+  {child, done, stop, stopping, lost: lost.signal}
+
+share {journal, worker, signalGroup}

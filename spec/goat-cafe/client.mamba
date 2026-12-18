@@ -1,0 +1,15 @@
+# The Kofu browser entry restores the user and starts with no chosen menu
+# category. A guest at / can reuse the server's complete sign-in page.
+# For a known user or a deep link, discard the server's route data before
+# hydration so the browser runs its guards and loads private data itself.
+# The stylesheet import supplies the client.css requested by the page.
+grab {hydrate, createStore} from '@codecomeup/kofu/core'
+grab {getUser} from './app/utilities/users-service'
+grab {routes} from './app/kofu/routes'
+grab './app/style.css'
+
+user = getUser()
+store = createStore {user, selected: ''}
+if user or location.pathname isnt '/'
+  document.getElementById('kofu-data')?.remove()
+hydrate {routes, store}

@@ -1,0 +1,33 @@
+# This endpoint serves paired deployment operators on the management network.
+# Configure EARVIN_AGENT_PORT and the intended EARVIN_ADDRESS in agent.env.
+# Place host.key and host.crt in /var/lib/earvin-agent alongside the private
+# grant database. The earvin-link group lets this account reach the receiver
+# socket. Keep the signing key and application credentials out of this unit.
+# Starting the agent also requests the receiver. Check both before pairing.
+
+[Unit]
+Description=Earvin authenticated deployment endpoint
+After=network.target earvin-receiver.service
+Wants=earvin-receiver.service
+
+[Service]
+User=earvin
+Group=earvin
+SupplementaryGroups=earvin-link
+StateDirectory=earvin-agent
+StateDirectoryMode=0700
+Environment=EARVIN_AUTH=/var/lib/earvin-agent EARVIN_SOCKET=/run/earvin-link/cafe.sock
+EnvironmentFile=/etc/earvin/agent.env
+ExecStart=/usr/local/bin/node /opt/earvin/dist/cli/earvin.js agent
+Restart=on-failure
+RestartSec=2
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

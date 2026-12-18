@@ -1,0 +1,44 @@
+# Earvin project. See earvin doctor for local prerequisite checks.
+# Review the generated target and branch before committing this file. List
+# the pages, guarded paths and endpoints the public proxy should expose.
+# Cover application-specific endpoint behavior in deploy/smoke.mamba.
+# Keep only binding names here. Supply their versions to doctor and plan,
+# and put the actual values in the application service environment.
+# Earvin reads this file as literal data. Keep the single project assignment
+# and matching share. Editing even a comment changes the next plan digest.
+project =
+  name: '%NAME%'
+  runtime: 'node@24'
+  build:
+    install: 'npm ci'
+    compile: 'npm run build'
+    test: 'npm test'
+    package: 'wardell-kofu'
+  service:
+    start: 'npm start'
+    port: 'auto'
+    live: '/_wardell/live'
+    ready: '/_wardell/ready'
+    smoke: 'npm run smoke'
+  routes:
+    pages: ['/']
+    guarded: []
+    endpoints: []
+  production:
+    server: '%SERVER%'
+    origin: '%ORIGIN%'
+    branch: '%BRANCH%'
+    approval: 'manual'
+    environment:
+      NODE_ENV: 'production'
+      WARDELL_KOFU: 'yes'
+    secrets: ['POSTGRES_URI', 'SECRET', 'KOFU_SESSION_KEY']
+  rollout:
+    strategy: 'blue-green'
+    consecutivePasses: 3
+    deadlineSeconds: 45
+    drainSeconds: 30
+    keepReleases: 5
+    schema: 'project-v1'
+
+share project

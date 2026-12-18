@@ -1,0 +1,203 @@
+# The traffic coordinator uses save for individual checkpoints and record
+# for the activation decision. Distinguish the archive bytes keyed by digest
+# from the ordered list of retained releases. A switch can need an archive
+# before its activation appears in that list.
+# The transition log supports request lookup and recovery. Activation events
+# survive release pruning so the operator can still review previous decisions.
+#
+# A private SQLite catalog owns signed archive bytes and an activation history.
+# One console holds the database exclusively. No cafe records or credentials
+# enter it. Omitting --store keeps the catalog in memory for this session.
+grab fs from 'node:fs'
+grab {join} from 'node:path'
+grab {DatabaseSync} from 'node:sqlite'
+
+# Create only an owner-private directory. Refuse links and foreign files
+# before asking SQLite to open or create its database.
+location = (directory) ->
+  return ':memory:' unless directory?
+  fs.mkdirSync directory, {recursive: yes, mode: 448}
+  root = fs.lstatSync directory
+  unless root.isDirectory() and root.uid is process.getuid() and (root.mode & 63) is 0
+    panic make Error 'Choose a private release directory owned by this account (0700)'
+  file = join directory, 'releases.sqlite'
+  info = fs.lstatSync file, throwIfNoEntry: no
+  if info and not (info.isFile() and info.nlink is 1 and info.uid is process.getuid())
+    panic make Error 'Expected a private regular release database'
+  file
+
+# Upgrade the old inline BLOB layout under the same exclusive transaction
+# as schema creation. A killed coordinator may have signalled a new cafe
+# that is still absent from releases. Carry that pending archive forward.
+separateArchives = (db) ->
+  hasColumn = (table, name) ->
+    db.prepare("SELECT 1 FROM pragma_table_info(?) WHERE name=?").get table, name
+  if hasColumn 'releases', 'archive'
+    db.exec """
+      INSERT INTO archives SELECT digest, archive FROM releases;
+      ALTER TABLE releases DROP COLUMN archive;
+    """
+  if hasColumn 'coordinator', 'incoming'
+    db.exec """
+      INSERT INTO archives(digest, archive)
+        SELECT json_extract(snapshot, '$.pending.digest'), incoming
+        FROM coordinator
+        WHERE incoming IS NOT NULL AND json_extract(snapshot, '$.change') IS NOT NULL
+        ON CONFLICT(digest) DO NOTHING;
+      ALTER TABLE coordinator DROP COLUMN incoming;
+    """
+
+# The latest two distinct activations are always pinned. Restoring an older
+# digest moves it to the front without duplicating its archive or erasing
+# the previous activation event. A resume cannot displace the prior version.
+catalog = (directory) ->
+  db = make DatabaseSync location(directory)
+  close = -> db.close()
+  # Use a full sync on every WAL commit. The exclusive owner holds the
+  # writer lock for the session. Bound automatic checkpoints at 4096 pages
+  # so a single typical cafe archive fits without immediate writeback.
+  attempt
+    db.exec """
+      PRAGMA locking_mode=EXCLUSIVE;
+      PRAGMA journal_mode=WAL;
+      PRAGMA synchronous=FULL;
+      PRAGMA cache_size=-16384;
+      PRAGMA wal_autocheckpoint=4096;
+      PRAGMA secure_delete=ON;
+      BEGIN EXCLUSIVE;
+      CREATE TABLE IF NOT EXISTS archives (
+        digest TEXT PRIMARY KEY NOT NULL, archive BLOB NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS releases (
+        digest TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, metadata TEXT NOT NULL,
+        activated INTEGER NOT NULL UNIQUE
+      );
+      CREATE TABLE IF NOT EXISTS events (
+        id INTEGER PRIMARY KEY, at TEXT NOT NULL, action TEXT NOT NULL,
+        previous TEXT, digest TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS transitions (
+        seq INTEGER PRIMARY KEY, at TEXT NOT NULL, request TEXT NOT NULL,
+        digest TEXT NOT NULL, phase TEXT NOT NULL, generation TEXT
+      );
+      CREATE INDEX IF NOT EXISTS by_request ON transitions(request, seq);
+      CREATE TABLE IF NOT EXISTS coordinator (
+        singleton INTEGER PRIMARY KEY CHECK (singleton=1), snapshot TEXT
+      );
+      INSERT OR IGNORE INTO coordinator(singleton) VALUES(1);
+    """
+    separateArchives db
+    db.exec 'COMMIT'
+  onFail issue
+    close()
+    panic make Error 'Release store is unavailable or already open'
+
+  # Return detached public records, never SQLite blobs or credential values.
+  list = ->
+    rows = db.prepare('SELECT digest, fingerprint, metadata FROM releases ORDER BY activated DESC').all()
+    rows.map ({digest, fingerprint, metadata}, index) ->
+      Object.assign JSON.parse(metadata), {digest, fingerprint, pinned: index < 2}
+
+  events = ->
+    db.prepare('SELECT * FROM events ORDER BY id').all()
+
+  # report reads a bounded tail even after years of deployments. Select
+  # only public columns. A pruned release can still have an activation.
+  recent = ->
+    activations = db.prepare("""
+      SELECT e.id, e.at, e.action, e.previous, e.digest,
+        json_extract(r.metadata, '$.commit') AS revision
+      FROM events AS e LEFT JOIN releases AS r ON r.digest = e.digest
+      ORDER BY e.id DESC LIMIT 10
+    """).all()
+    transitions = db.prepare("""
+      SELECT seq, at, request, digest, phase, generation
+      FROM transitions ORDER BY seq DESC LIMIT 25
+    """).all()
+    {activations, transitions}
+
+  # Look up one deployment via by_request, newest first, then restore
+  # time order. Explicitly mark any gap instead of inventing a start time.
+  trace = (id) ->
+    unless typeof id is 'string' and /^[a-zA-Z0-9_-]{1,80}$/.test id
+      panic make Error 'Expected one deployment request ID'
+    rows = db.prepare("""
+      SELECT seq, at, digest, phase, generation FROM transitions
+      WHERE request = ? ORDER BY seq DESC LIMIT 33
+    """).all id
+    panic make Error 'Unknown deployment request ID' unless rows.length
+    {requestId: id, phase: rows[0].phase, truncated: rows.length > 32, steps: rows.slice(0, 32).reverse()}
+
+  # A lookup only returns a candidate for verification. Trust is established
+  # again from the independently supplied public key and the signed archive.
+  # SQLite hands us a new Uint8Array. View those owned bytes directly so
+  # confirmation and restart avoid a second full archive allocation.
+  incoming = (digest) ->
+    row = db.prepare('SELECT archive FROM archives WHERE digest=?').get digest
+    panic make Error 'Missing signed release archive' unless row
+    bytes = row.archive
+    Buffer.from bytes.buffer, bytes.byteOffset, bytes.byteLength
+
+  read = (digest) ->
+    row = db.prepare('SELECT fingerprint FROM releases WHERE digest=?').get digest
+    panic make Error 'Choose a retained release from releases' unless row
+    {digest, fingerprint: row.fingerprint, archive: incoming(digest)}
+
+  # The public journal never contains private paths, credentials or approval
+  # tokens. The singleton saves only the most recent recovery instructions.
+  history = -> db.prepare('SELECT * FROM transitions ORDER BY seq').all()
+  last = (id) -> db.prepare('SELECT * FROM transitions WHERE request=? ORDER BY seq DESC LIMIT 1').get id
+  load = -> JSON.parse db.prepare('SELECT snapshot FROM coordinator').get().snapshot
+  append = (entry) ->
+    {request, digest, phase, generation} = entry
+    db.prepare('INSERT INTO transitions(at, request, digest, phase, generation) VALUES (?, ?, ?, ?, ?)').run make Date().toISOString(), request, digest, phase, generation
+    db.prepare('UPDATE coordinator SET snapshot=?').run JSON.stringify(entry)
+  # Only prune at a terminal decision. During reload, an unlisted archive
+  # can be the sole durable copy of a cafe that already serves customers.
+  prune = -> db.exec 'DELETE FROM archives WHERE digest NOT IN (SELECT digest FROM releases)'
+  transaction = (work) ->
+    db.exec 'BEGIN IMMEDIATE'
+    attempt
+      work()
+      db.exec 'COMMIT'
+    onFail issue
+      db.exec 'ROLLBACK'
+      panic issue
+
+  # Store verified bytes with the boot checkpoint. They remain unlisted
+  # until record() commits the activation. Discard, rejection and interrupted
+  # staging all release this reservation while preserving retained digests.
+  save = (entry, archive) -> transaction ->
+    if archive
+      db.prepare('INSERT INTO archives VALUES (?, ?)').run entry.digest, archive
+    append entry
+    prune() if entry.phase in ['rejected', 'interrupted', 'discarded']
+
+  clear = -> transaction ->
+    db.exec 'UPDATE coordinator SET snapshot=NULL'
+    prune()
+
+  # A failed transaction leaves the previous pins intact. The caller must
+  # reconcile an already signaled switch, even when persistence failed.
+  record = (action, previous, release, entry) ->
+    {digest, fingerprint, metadata} = release
+    attempt
+      transaction ->
+        insert = db.prepare 'INSERT INTO events (at, action, previous, digest) VALUES (?, ?, ?, ?)'
+        result = insert.run make Date().toISOString(), action, previous, digest
+        upsert = db.prepare """
+          INSERT INTO releases(digest, fingerprint, metadata, activated)
+            SELECT digest, ?, ?, ? FROM archives WHERE digest=?
+          ON CONFLICT(digest) DO UPDATE SET activated=excluded.activated,
+            metadata=excluded.metadata, fingerprint=excluded.fingerprint
+        """
+        updated = upsert.run fingerprint, JSON.stringify(metadata), result.lastInsertRowid, digest
+        panic make Error 'Missing activation bytes' unless updated.changes is 1
+        db.prepare('DELETE FROM releases WHERE digest IN (SELECT digest FROM releases ORDER BY activated DESC LIMIT -1 OFFSET ?)').run metadata.keepReleases
+        prune()
+        append entry if entry
+    onFail
+      panic make Error 'Could not save the activation. Inspect the serving target'
+  {list, events, read, record, close, save, last, load, incoming, history, clear, recent, trace}
+
+share {catalog}

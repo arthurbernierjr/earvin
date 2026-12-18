@@ -1,0 +1,8 @@
+# Earvin takes its source snapshot from Git. Leave each machine's secrets,
+# builds, installed packages, logs and local databases out of that snapshot.
+.env*
+.earvin/
+.wardell/
+node_modules/
+*.log
+*.sqlite*

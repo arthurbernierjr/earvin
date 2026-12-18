@@ -1,0 +1,124 @@
+# Send only the active Git tree, runtime files and managed database over
+# the existing SSH stream. All fragments use the same site layout as deploy.
+# No helper survives the connection and no repository credential is packed.
+grab {runtime,layout,routing} from './ubuntu'
+
+# Compile this small function with Earvin and run it as the site account.
+# VACUUM INTO reads a consistent SQLite snapshot, including committed WAL
+# pages. Keep the temporary copy private and unlink it even on a read error.
+sqliteCopy = (file,sink) ->
+  {DatabaseSync} = require 'node:sqlite'
+  fs = require 'node:fs'
+  dir = fs.mkdtempSync '/tmp/earvin-copy-'
+  attempt
+    db = make DatabaseSync file,{readOnly:yes}
+    db.exec "VACUUM INTO '#{dir}/copy'"
+    db.close()
+    {pipeline} = require 'node:stream/promises'
+    waitForIt pipeline fs.createReadStream(dir + '/copy'),sink
+  regardless
+    fs.rmSync dir,{recursive:yes,force:yes}
+
+# A shared lock holds the live pointer still across the capture. Route
+# comparison validates the slot before using it to name a runtime file.
+# The Git pack contains the commit and tree, excluding all parent history.
+capture = (target) ->
+  {marker,kind,id} = target
+  {base,web,git,db} = layout marker
+  code = ('(' + sqliteCopy.toString() + ')("data/app.sqlite",process.stdout)').replaceAll "'", "'\\''"
+  state = if kind is 'static' then "echo none" otherwise """
+    base64 -w0 "$current.env"
+    echo
+    if grep -Fxq 'SQLITE_FILE=#{base}/data/app.sqlite' "$current.env"; then
+      echo sqlite
+      web node -e '#{code}' | base64 -w0
+    elif grep -Fxq 'POSTGRES_URI=postgresql://#{web}@localhost/#{db}?host=%2Fvar%2Frun%2Fpostgresql&port=5432&sslmode=disable' "$current.env"; then
+      echo postgres
+      web pg_dump -Fc -d #{db} | base64 -w0
+    elif grep -Fxq 'EARVIN_STORE=external-postgres' "$current.env"; then
+      echo external-postgres
+    elif grep -Fxq 'EARVIN_STORE=mongodb' "$current.env"; then
+      echo mongodb
+    else
+      echo none
+    fi
+    """
+  """
+  #{runtime(marker)}
+  test "$(cat owner)" = #{id}
+  exec 9<deploy.lock
+  flock -sn 9
+  read -r current commit < active
+  #{routing(marker,kind)}
+  route "$current" | cmp -s - "$file"
+  [[ "$commit" =~ ^[a-f0-9]{40}$ ]]
+  gitdir=/var/lib/#{git}/project
+  echo "$commit"
+  { echo "$commit"; repo -C "$gitdir" rev-parse "$commit^{tree}"; repo -C "$gitdir" ls-tree -rt "$commit" | awk '{print $3}'; } | repo -C "$gitdir" pack-objects --stdout | base64 -w0
+  echo
+  if test -f production.env; then base64 -w0 production.env; fi
+  echo
+  #{if kind is 'static' then 'echo' otherwise ':'}
+  #{state}
+  echo
+  echo END
+  if test -f "$current.env" && grep -Fxq 'UPLOAD_DIR=#{base}/uploads' "$current.env"; then
+    test -d uploads && test ! -L uploads
+    web tar --format=ustar -cf - -C uploads . | base64 -w0
+  fi
+  echo
+  """
+
+# Load a single shallow commit as the unprivileged Git user. A new origin
+# keeps normal updates available even if GitHub was offline during recovery.
+importTree = (target,config,commit) ->
+  {marker,id} = target
+  {git} = layout marker
+  {hosting,production} = config
+  url = if hosting.access is 'public' then "https://github.com/#{hosting.repository}.git" otherwise "git@github.com:#{hosting.repository}.git"
+  """
+  #{runtime(marker)}
+  test "$(cat owner)" = #{id}
+  test ! -e active
+  dir=/var/lib/#{git}/project
+  test ! -e "$dir"
+  repo init -q -b #{production.branch} "$dir"
+  repo -C "$dir" index-pack --stdin >/dev/null
+  echo #{commit} | runuser -u #{git} -- tee "$dir/.git/shallow" >/dev/null
+  repo -C "$dir" update-ref HEAD #{commit}
+  repo -C "$dir" remote add origin #{url}
+  """
+
+# Database input travels separately on stdin. No --clean, role elevation
+# or writes to a running site's database are part of disaster recovery.
+importData = (target,store) ->
+  {marker,id} = target
+  {db,web} = layout marker
+  step = if store is 'postgres' then """
+    web pg_restore --single-transaction --no-owner --no-privileges -d #{db}
+    touch seeded
+    """ otherwise """
+    install -d -m700 -o #{web} -g #{web} data
+    web bash -euc 'umask 077; set -C; cat > data/app.sqlite'
+    """
+  """
+  #{runtime(marker)}
+  test "$(cat owner)" = #{id}
+  test ! -e active
+  #{step}
+  """
+
+# Extract only a verified, regular-file collection as the site user.
+importUploads = (target) ->
+  {marker,id} = target
+  {web} = layout marker
+  """
+  #{runtime(marker)}
+  test "$(cat owner)" = #{id}
+  test ! -e active
+  test ! -e uploads
+  install -d -m700 -o #{web} -g #{web} uploads
+  web tar --no-same-owner --no-same-permissions -xf - -C uploads
+  """
+
+share {importUploads,sqliteCopy,capture,importTree,importData}

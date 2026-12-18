@@ -1,0 +1,103 @@
+# One instance per Wardell app connects Kofu actions to Task records.
+# Map the public id to taskId and the one-based revision to Wardell's
+# zero-based __v. Keep owner and the internal record ID out of responses.
+#
+# Reads can share a query for one viewer in one turn. A recent write can
+# also save a lookup on the next edit. Neither shortcut decides who may
+# write. The database checks the guarded revision even when another worker
+# changed the row. Deletes claim that revision and remove it in one transaction.
+grab {randomUUID} from 'node:crypto'
+grab {setImmediate: nextTurn} from 'node:timers/promises'
+grab Task from './Task.mamba'
+
+publicTodo = (row) ->
+  {id: row.taskId, title: row.title, done: row.done, revision: row.__v + 1}
+
+blueprint Todos
+  # One repository belongs to one Kofu application. A pending read is
+  # shared only by requests with the same verified viewer in this turn.
+  constructor: (@app) ->
+    @pending = make Map()
+    @recent = make Map()
+    @plans = make Map()
+    @expiry = nothing
+
+  # Close admission before querying. Even a slow read cannot hide a new
+  # revision from a request arriving after a committed write.
+  loadList: (owner) ->
+    waitForIt nextTurn()
+    @pending.delete owner
+    # A Wardell view holds the owner predicate and selected field names.
+    # Reuse the frozen plan, never query results. Keep even anonymous
+    # traffic bounded to 64 plans per application.
+    tasks = @plans.get owner
+    unless tasks
+      tasks = Task.where({owner}).select 'taskId', 'title', 'done', '__v'
+      @plans.delete @plans.keys().next().value if @plans.size >= 64
+      @plans.set owner,tasks
+    tasks.latest 'createdAt', 'taskId'
+
+  # Keep callers' returned arrays independent. The shared rows contain
+  # only scalar public fields. No results survive in the pending map.
+  list: (owner) ->
+    batch = @pending.get owner
+    unless batch
+      batch = @loadList owner
+      @pending.set owner,batch
+    rows = waitForIt batch
+    rows.map publicTodo
+
+  # Keep a small set of Wardell-issued models for follow-up edits. These
+  # are never returned by list. Only PostgreSQL can accept a revision.
+  remember: (row) ->
+    unless @expiry
+      flush = =>
+        @recent.clear()
+        @expiry = nothing
+      @expiry = setTimeout(flush, 30000).unref()
+    # Replace the same key in place on a sequence of edits. Evict only
+    # for a new task, never for another revision of the active one.
+    if @recent.size >= 64 and not @recent.has row.taskId
+      @recent.delete @recent.keys().next().value
+    @recent.set row.taskId, row
+    publicTodo row
+
+  add: (owner, title) ->
+    @remember waitForIt Task.create {owner, title, done: no, taskId: randomUUID()}
+
+  # A guarded revision claims the row for the rest of a delete transaction.
+  # An edit racing with that claim receives the same conflict as a stale tab.
+  change: (owner, item, fields, removing = no) ->
+    id = item.id
+    version = item.revision - 1
+    row = @recent.get id
+    if row and row.owner is owner and row.__v is version
+      # Wardell creates a separate draft per call. Two editors can use
+      # the same issued snapshot without doing an extra SELECT. Each
+      # UPDATE still compares ownership, task, previous values, _id and __v.
+      guard = {owner, taskId:id, title:row.title, done:row.done}
+    otherwise
+      guard = {owner, taskId:id}
+      row = waitForIt Task.findOne guard
+      return nothing unless row and row.__v is version
+    apply = (draft) -> Object.assign draft, fields
+    attempt
+      saved = waitForIt Task.revise row, apply, {guard}
+      unless removing
+        return @remember saved
+      @recent.delete id if @recent.get(id) is row
+      saved
+    onFail error
+      # A late conflict cannot evict a newer revision that won the race.
+      @recent.delete id if @recent.get(id) is row
+      return nothing if error.status is 409
+      panic error
+
+  remove: (owner, item) ->
+    @app.transaction =>
+      row = waitForIt @change owner, item, {}, yes
+      return no unless row
+      waitForIt Task.delete row._id
+      yes
+
+share Todos

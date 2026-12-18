@@ -1,0 +1,126 @@
+# Turn a literal deployment recipe into the two kinds of work Ubuntu
+# can do today. A recipe owns application conventions. NGINX, database
+# preparation, the PM2 slots and the SSH transport stay independent.
+grab {readInput} from '../engine/source'
+grab {checkPackages,readJson} from '../engine/plan'
+
+catalog = '''
+  Earvin recipes · choose one in earvin.mamba
+
+  kofu-wardell   Kofu + Wardell · build, server and readiness
+  kofu           Kofu · build, origin and persistent session key
+  wardell        Wardell · API and readiness
+  mambascript    Plain MambaScript · project npm scripts
+  node           Plain Node.js · start script or JS entry
+  static         Static website · publish files with NGINX
+
+  Custom · choose your own recipe name and set base to node or static.
+  Preview with earvin . --preview before you connect.
+  '''
+
+titles =
+  'kofu-wardell': 'Kofu + Wardell'
+  kofu: 'Kofu'
+  wardell: 'Wardell'
+  mambascript: 'Plain MambaScript'
+  node: 'Plain Node.js'
+  static: 'Static website'
+
+# The full reference applications use locked package versions, tests,
+# a one-time seed, and a separate smoke suite. Do not silently drop these
+# guarantees when a reference application loses a script.
+fullStack = (pkg,take,config,target) ->
+  checkPackages pkg,readJson(take('package-lock.json'),'package-lock.json')
+  unless typeof pkg.name is 'string' and /^[a-z][a-z0-9-]{0,62}$/.test(pkg.name) and pkg.scripts.start is 'wardell start --app app.mamba' and pkg.scripts.seed is 'wardell seed --app app.mamba'
+    panic make Error 'Use the standard Wardell start and seed scripts for app.mamba and a lowercase app name, or choose a custom Node deployment.'
+  forEvery file in ['app.mamba','main.mamba','client.mamba','deploy/smoke.mamba']
+    panic make Error "Empty Kofu + Wardell file: #{file}" unless take(file).length
+  if target.uploads or target.database and target.database isnt 'postgres' or target.secrets or target.health or target.build or target.start
+    panic make Error 'The reference recipe manages PostgreSQL, credentials and probes. Use the full release manifest for an external database.'
+  config.name = pkg.name
+  config.hosting.database = 'local-postgres'
+  config.hosting.environment = 'generated'
+  config
+
+# Inspect package metadata as data. Every inferred input must match Git
+# at deployment time. An explicit recipe always wins over detection.
+recognize = (root,inputs,target) ->
+  take = (path) -> inputs[path] = readInput root,path
+  chosen = target.recipe
+  unless chosen and (target.base or chosen in ['node','static'])
+    pkg = readJson take('package.json'),'package.json'
+    deps = pkg.dependencies or {}
+    kofu = deps['@codecomeup/kofu']
+    wardell = deps['@codecomeup/wardell']
+    unless chosen
+      unless kofu or wardell
+        panic make Error "Select a recipe for this project. Run earvin recipes for built-ins and custom deployment options."
+      chosen = if kofu and wardell then 'kofu-wardell' otherwise if kofu then 'kofu' otherwise 'wardell'
+  known = Object.hasOwn titles,chosen
+  if known and target.base or not known and not target.base
+    panic make Error 'Only custom recipes need a base. Choose node or static.'
+  recipe = if known then chosen otherwise target.base
+  config =
+    recipe: chosen
+    title: if known then titles[chosen] otherwise 'Custom · ' + chosen
+    name: target.repository.split('/')[1]
+    production:
+      origin: target.origin
+      branch: target.branch or 'main'
+    hosting:
+      repository: target.repository
+      access: target.access or 'public'
+      exposure: target.exposure or 'private'
+      aliases: target.aliases
+      nameservers: target.nameservers
+      ufw: target.ufw
+  config.uploads = target.uploads
+  config.build = target.build
+  if recipe is 'static'
+    if target.uploads or target.start or target.entry or target.health or target.secrets or target.database
+      panic make Error 'A static website only takes a build and public output directory'
+    if target.build and not target.output
+      panic make Error 'Set output to the public build directory'
+    config.preset = 'static'
+    config.output = target.output
+    return config
+  if target.output or target.entry and (target.start or recipe isnt 'node')
+    panic make Error 'Use entry for a plain Node file only. Use output for static websites.'
+  config.kofu = recipe in ['kofu','kofu-wardell']
+  config.wardell = recipe in ['wardell','kofu-wardell']
+  if config.kofu and not kofu or config.wardell and not wardell or recipe is 'mambascript' and not deps.mambascript
+    panic make Error 'Missing framework dependency for the chosen recipe. Check package.json.'
+  if pkg
+    scripts = pkg.scripts or {}
+    if recipe is 'kofu-wardell' and (scripts.smoke or scripts.start isnt 'wardell start')
+      return fullStack pkg,take,config,target
+    if config.kofu or scripts.build
+      config.build or= 'build'
+    forEvery script in [target.start or 'start',config.build] when script
+      unless Object.hasOwn(scripts,script) and typeof scripts[script] is 'string' and scripts[script].trim()
+        panic make Error "Missing npm script #{script} in package.json"
+  config.preset = 'node'
+  config.start = target.start
+  config.entry = target.entry
+  config.health = target.health or (if config.wardell then '/_wardell/ready' otherwise '/')
+  config.secrets = target.secrets or []
+  config.database = target.database or (if config.wardell then 'postgres' otherwise 'none')
+  if config.database is 'postgres'
+    config.hosting.database = 'local-postgres'
+  if config.database is 'mongodb' and 'MONGO_URI' not in config.secrets
+    config.secrets.push 'MONGO_URI'
+  if config.wardell and config.database is 'none'
+    panic make Error 'Choose postgres, external-postgres, sqlite or mongodb for Wardell'
+  if config.database isnt 'none' and ('SQLITE_FILE' in config.secrets or 'POSTGRES_URI' in config.secrets or (config.database isnt 'mongodb' and 'MONGO_URI' in config.secrets))
+    panic make Error 'Declare just one database. Earvin supplies the managed connection setting.'
+  if config.kofu and ('KOFU_SESSION_KEY' in config.secrets or 'KOFU_ORIGIN' in config.secrets or 'WARDELL_KOFU' in config.secrets)
+    panic make Error 'Earvin manages the Kofu origin and session settings'
+  if config.uploads and 'UPLOAD_DIR' in config.secrets
+    panic make Error 'Earvin sets UPLOAD_DIR when uploads are enabled'
+  if config.database is 'external-postgres'
+    config.secrets.push 'POSTGRES_URI'
+  config.managed = config.kofu or config.database is 'postgres'
+  config.hosting.environment = 'generated' if config.managed
+  config
+
+share {recognize,catalog}

@@ -1,0 +1,21 @@
+# Run a real coordinator outside the test process so only the controller
+# dies. The database and customer requests remain outside this child.
+# Pass the chosen phase and release references to runner.mamba as JSON.
+# Application bindings travel in the child environment. Require SIGKILL
+# so a timeout or ordinary startup error cannot masquerade as a crash
+# at the checkpoint that the parent intends to inspect.
+grab {fork} from 'node:child_process'
+grab {once} from 'node:events'
+grab {join} from 'node:path'
+grab assert from 'node:assert/strict'
+
+interrupt = (env, config) ->
+  child = fork join(__dirname, '../runner.mamba'), [JSON.stringify(config)],
+    execPath: process.execPath
+    execArgv: ['--require','mambascript/register']
+    env: Object.assign({}, process.env, env)
+    timeout: 30000
+  [code, signal] = waitForIt once child, 'exit'
+  assert.equal signal, 'SIGKILL', "Coordinator exited #{code} at #{config.crashAt}"
+
+share {interrupt}

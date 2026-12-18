@@ -1,0 +1,32 @@
+# The Kofu order and history routes use these calls to fetch receipts and
+# edit the signed-in customer's cart. Add takes a dish ID in the path.
+# Quantity sets an absolute count on an existing line. Checkout sends no
+# body and returns the paid receipt. The server supplies ownership, quoted
+# prices and totals for every response.
+grab sendRequest from './send-request'
+
+BASE_URL = '/api/orders'
+
+# Retrieve an unpaid order for the logged in user
+getCart = -> sendRequest "#{BASE_URL}/cart"
+
+# Add an item to the cart
+addItemToCart = (itemId :: String) ->
+  # Just send itemId for best security (no pricing)
+  sendRequest "#{BASE_URL}/cart/items/#{itemId}", 'POST'
+
+# Update the item's qty in the cart
+# A zero removes the line. A missing dish must be added with addItemToCart.
+# Sending info via the data payload instead of a long URL
+setItemQtyInCart = (itemId :: String, newQty :: Number) ->
+  sendRequest "#{BASE_URL}/cart/qty", 'PUT', {itemId, newQty}
+
+# Updates the order's (cart's) isPaid property to true
+checkout = ->
+  # Changing data on the server, so make it a POST request
+  sendRequest "#{BASE_URL}/cart/checkout", 'POST'
+
+# Return all paid orders for the logged in user
+getOrderHistory = -> sendRequest "#{BASE_URL}/history"
+
+share {getCart, addItemToCart, setItemQtyInCart, checkout, getOrderHistory}

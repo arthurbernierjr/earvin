@@ -1,0 +1,47 @@
+# Wardell calls createTasks for both start and seed. Even the empty seed
+# hook needs a completed build because creating the app loads its router.
+# Resolve current.json once so the HTML, action handlers and client assets
+# all come from the same build throughout this application's lifetime.
+#
+# Wardell owns the listener, health checks and Task binding. Pass one Todos
+# instance to Kofu for all requests here. Leave JSON parsing to Kofu so its
+# session and action handlers can read the original request body exactly once.
+grab {application, env} from '@codecomeup/wardell'
+grab {configured, postgres} from '@codecomeup/wardell/data'
+grab Task from './models/Task.mamba'
+grab Todos from './models/Todos.mamba'
+grab {join} from 'node:path'
+
+createTasks = (settings = process.env) ->
+  config = env settings
+  # Pin a bounded number of parameterized statements per connection.
+  # Let Wardell diagnose conflicting store selections as usual.
+  store = if config.get('POSTGRES_URI') and config.get('MONGO_URI') is missing and config.get('SQLITE_FILE') is missing
+    postgres config.required('POSTGRES_URI'), statementLimit: 16
+  otherwise
+    configured config
+  app = application
+    port: config.port()
+    json: no
+    shutdownMs: Number config.get 'EARVIN_DRAIN_MS', '5000'
+    database: store
+    models: [Task]
+  app.seed -> nothing
+  root = join __dirname, '.wardell'
+  folder = require join(root, 'current.json')
+  panic make Error 'Invalid build pointer' unless /^build-[a-zA-Z0-9]{6}$/.test folder
+  {pages} = require join(root, folder, 'main.js')
+  router = pages make Todos app
+  fallback = (ctx) -> ctx.response.status(404).end()
+  # Resolve only the two published assets relative to their signed folder.
+  asset = (name) ->
+    (req, res) -> res.sendFile name, root: join(root, folder, 'public'), cacheControl: no
+  forEvery name in ['client.css', 'client.js']
+    app.get '/' + name, asset(name), fallback
+  forEvery path in ['/', '/tasks/:filter']
+    app.get path, router, fallback
+  app.post '/_kofu/session', router, fallback
+  app.post '/_kofu/actions/:id', router, fallback
+  app
+
+share createTasks

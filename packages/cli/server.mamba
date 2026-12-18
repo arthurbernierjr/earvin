@@ -1,0 +1,53 @@
+# The agent accepts HTTPS requests. The receiver reconciles the release store
+# before replacing its old socket and listening for the agent on that path.
+# Keep their environment files separate. Only the receiver reads the version
+# inventory again on demand and passes application bindings to traffic.
+# SIGTERM closes the listener before asking the receiver to stop its workers.
+# The short-lived invite and revoke paths instead open and close a grants
+# database in a single invocation, even when the requested operation fails.
+# The paired CLI never needs access to the private server key or bindings.
+grab fs from 'node:fs'
+grab {once} from 'node:events'
+grab {access, agent, enroll, remote} from '../engine/remote'
+grab {receiver} from '../engine/receiver'
+
+# Start serving only after the listener is established. Unix socket access
+# is restricted to the runtime directory and service group.
+serve = (command, env) ->
+  socket = env.EARVIN_SOCKET
+  if command is 'agent'
+    server = agent env.EARVIN_AUTH, socket
+    server.listen Number(env.EARVIN_AGENT_PORT), env.EARVIN_ADDRESS orElse '127.0.0.1'
+  otherwise
+    versions = -> JSON.parse fs.readFileSync env.EARVIN_VERSIONS
+    scope = {application: env.EARVIN_APPLICATION, site: env.EARVIN_SITE}
+    {server, stop} = waitForIt receiver Number(env.EARVIN_PORT), env.EARVIN_STORE, env.EARVIN_PUBLIC_KEY, env, {scope, versions}
+    fs.unlinkSync socket if fs.lstatSync(socket, throwIfNoEntry: no)?.isSocket()
+    server.listen socket
+  waitForIt once server, 'listening'
+  present JSON.stringify {service: command, listening: yes}
+  waitForIt once process, 'SIGTERM'
+  server.close()
+  waitForIt once server, 'close'
+  waitForIt stop() if stop
+  return
+
+# Owner access is filesystem permission on the private agent directory.
+# No credential values appear in command arguments or JSON output.
+operate = (command, args) ->
+  if command in ['agent', 'receiver']
+    return serve command, process.env
+  [file, action] = args
+  if command is 'remote'
+    result = waitForIt remote file, action, args.slice(2)
+  otherwise if command is 'enroll'
+    result = waitForIt enroll file, action
+  otherwise
+    grants = access file
+    attempt
+      result = if command is 'invite' then grants.invite(action, args[2]) otherwise grants.revoke()
+    regardless
+      grants.close()
+  present JSON.stringify result
+
+share {operate}

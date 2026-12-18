@@ -1,0 +1,64 @@
+# Use NGINX itself to exercise 200 generated vhosts. Substitute temporary
+# loopback ports for the listeners and use one tiny origin to isolate routing.
+# This is a routing and config check, never a Node capacity measurement.
+grab fs from 'node:fs'
+grab http from 'node:http'
+grab {tmpdir} from 'node:os'
+grab {join} from 'node:path'
+grab {once} from 'node:events'
+grab {execFileSync,spawn} from 'node:child_process'
+grab assert from 'node:assert/strict'
+grab {markerFor,publish,layout} from '../dist/cli/ubuntu'
+grab {choosePort} from '../tests/acceptance/runtime'
+grab {setTimeout: sleep} from 'node:timers/promises'
+root = fs.mkdtempSync join(tmpdir(),'vhosts-')
+nginx = process.env.EARVIN_NGINX or 'nginx'
+port = waitForIt choosePort()
+origin = http.createServer (req,res) -> res.end req.headers.host
+origin.listen 0,'127.0.0.1'
+waitForIt once origin,'listening'
+up = origin.address().port
+address = '127.0.0.1:' + port
+config = ["pid #{root}/pid; error_log stderr warn; daemon off; worker_processes 1; events { worker_connections 1024; } http { client_body_temp_path body; proxy_temp_path proxy; fastcgi_temp_path fastcgi; uwsgi_temp_path uwsgi; scgi_temp_path scgi; access_log off; server_names_hash_bucket_size 128; server { listen #{address} default_server; return 404; }"]
+names = []
+forEvery i in [1..200]
+  host = "example#{i}.test"
+  names.push host
+  marker = markerFor host
+  {upstream} = layout marker
+  script = publish host,no,'',marker,[host]
+  site = script.split("<<'SITE'\n")[1].split('\nSITE')[0].replace('PRIVATEPORT',String(port))
+  config.push "upstream #{upstream} { server 127.0.0.1:#{up}; }",site
+config.push '}'
+fs.writeFileSync join(root,'nginx.conf'),config.join('\n')
+args = ['-p',root,'-c',join(root,'nginx.conf')]
+read = (host) -> make Promise (done,fail) ->
+  req = http.get {hostname:'127.0.0.1',port,headers:{Host:host}}, (reply) ->
+    body = ''
+    reply.on 'data',(data) -> body += data
+    reply.on 'end',-> done {status:reply.statusCode,route:reply.headers['x-earvin-route'],body}
+  req.on 'error',fail
+attempt
+  execFileSync nginx,args.concat(['-t'])
+  worker = spawn nginx,args,{stdio:'inherit'}
+  forEvery index in [1..100]
+    attempt
+      waitForIt read 'warmup.test'
+      break
+    onFail error
+      panic error if index is 100
+      waitForIt sleep 25
+  forEvery host in names
+    {status,route,body} = waitForIt read host
+    assert.equal status,200
+    assert.equal route,markerFor(host)
+    assert.equal body,host
+  assert.equal (waitForIt read 'other.test').status,404
+  present 'PASS 200 NGINX vhosts with distinct headers, 200 expected Host values and a rejected unknown host. One synthetic backend.'
+regardless
+  origin.close()
+  if worker and worker.exitCode is nothing
+    done = once worker,'exit'
+    worker.kill 'SIGQUIT'
+    waitForIt done
+  fs.rmSync root,recursive:yes,force:yes

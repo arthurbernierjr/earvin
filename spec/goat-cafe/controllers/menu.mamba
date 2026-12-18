@@ -1,0 +1,99 @@
+# The authenticated list route calls sendMenu. Readers arriving together
+# at one cafe share a pair of queries and a JSON encoding. The next batch
+# reads both tables again, joins each category to its dishes and compares
+# the public fields before deciding whether to reuse the previous bytes.
+# Keep unchanged in sync with views/menu.mamba when adding a public field.
+#
+# The individual item route uses show instead. It returns the category ID
+# and preserves JSON null for a valid item ID with no matching record.
+grab {setImmediate: nextTurn} from 'node:timers/promises'
+grab {input} from '@codecomeup/wardell'
+grab Category from '../models/Category.mamba'
+grab Item from '../models/Item.mamba'
+grab {listed, detail, dollars} from '../views/menu.mamba'
+
+itemKey = input.objectId()
+# The cafe displays its entire small catalog. Read two flat projections
+# concurrently, then join by category ID within this batch. A previously
+# served category or price must never enter the next response.
+plans = make WeakMap()
+planFor = (app) ->
+  unless plans.has app
+    dishes = Item.select '_id', 'name', 'emoji', 'priceCents', 'category', 'createdAt', 'updatedAt', '__v'
+    groups = Category.select '_id', 'name', 'sortOrder', 'createdAt', 'updatedAt', '__v'
+    plans.set app, {dishes, groups}
+  plans.get app
+
+# Compare a fresh database result in its original name order with the
+# last public projection. Only the fields shown to customers participate.
+# A change to price, category rank or row order must win even when a bulk
+# SQL import left __v untouched. No query results bypass authentication.
+sameRecord = (a,b) ->
+  return no unless a._id is b._id and a.name is b.name and a.__v is b.__v
+  a.createdAt is b.createdAt and a.updatedAt is b.updatedAt
+
+unchanged = (items, groups, prior) ->
+  return no unless prior and items.length is prior.byName.length
+  forEvery dish,i in items
+    old = prior.byName[i]
+    return no unless sameRecord(dish,old) and dish.emoji is old.emoji and dollars(dish.priceCents) is old.price
+    category = groups.get dish.category
+    return no unless category and sameRecord(category,old.category) and category.sortOrder is old.category.sortOrder
+  yes
+
+# For a warm menu skip rebuilding the public objects and sorting them.
+# On a miss keep two orderings of the same frozen projections. Never keep
+# the raw records, which can include fields that do not belong in a response.
+encoded = make WeakMap()
+byRank = (a,b) -> a.category.sortOrder - b.category.sortOrder
+assemble = (plan, items, categories) ->
+  lookup = make Map()
+  lookup.set group._id, group forEvery group in categories
+  return plan.last.rows if unchanged items,lookup,plan.last
+  project = (item) ->
+    category = lookup.get item.category
+    panic make Error 'Menu category unavailable' unless category
+    listed item,category
+  byName = items.map project
+  rows = byName.slice().sort byRank
+  bytes = Buffer.from JSON.stringify rows
+  if rows.length <= 256 and bytes.length <= 262144
+    forEvery row in rows
+      Object.freeze row.category
+      Object.freeze row
+    plan.last = {byName,rows:Object.freeze(rows)}
+  encoded.set rows,bytes
+  rows
+
+# Close admission before starting SQL. A reader arriving during this
+# query must be able to see a price change committed by another worker.
+batches = make WeakMap()
+loadMenu = (app) ->
+  waitForIt nextTurn()
+  batches.delete app
+  plan = planFor app
+  {dishes, groups} = plan
+  [items, categories] = waitForIt Promise.all [dishes.ascending('name'), groups.all()]
+  assemble plan, items, categories
+
+# Only authenticated readers of the same cafe can join this batch.
+index = (ctx) ->
+  app = ctx.request.app
+  unless batches.has app
+    batches.set app, loadMenu app
+  batches.get app
+
+sendMenu = (ctx) ->
+  rows = waitForIt index ctx
+  ctx.response.setHeader 'Cache-Control', 'private, no-store'
+  ctx.response.setHeader 'Content-Type', 'application/json; charset=utf-8'
+  ctx.response.send encoded.get rows
+  return
+
+# Resolve a single dish and shape its details for the menu view.
+show = (ctx) ->
+  itemId = ctx.param 'id', itemKey
+  item = waitForIt Item.find itemId
+  if item then detail item otherwise nothing
+
+share {index, sendMenu, show}

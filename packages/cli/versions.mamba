@@ -1,0 +1,74 @@
+# Version labels belong to promoted builds, even if two builds use one
+# commit. The one private candidate occupies the spare slot until the
+# operator promotes or discards it. No workstation journal is authoritative.
+grab * as ubuntu from './ubuntu'
+
+versionPattern = /^(0|[1-9]\d{0,7})\.(0|[1-9]\d{0,7})\.(0|[1-9]\d{0,7})$/
+notePattern = /^[\x20-\x7e]{1,140}$/
+
+# Only validated digits and base64 reach the remote command. Display the
+# SHA before confirmation so a regular update cannot be mistaken for a stage.
+prepare = (target,io) ->
+  unless target.marker and target.kind in ['node','static']
+    panic make Error 'Stage a guided Node or static site after its first deployment'
+  version = waitForIt io.ask 'Release version · for example 1.2.0'
+  panic make Error 'Use major.minor.patch with no leading zeros' unless versionPattern.test version
+  notes = waitForIt io.ask 'Release notes · one short public line, no secrets'
+  panic make Error 'Write 1–140 printable ASCII characters' unless notePattern.test notes
+  io.say "Stage #{version} privately · #{notes}"
+  io.say 'The live route stays in place. This uses the spare slot and shares production data.'
+  io.say 'Staging Node replaces the rollback worker. Check migrations and background jobs first.'
+  {version,notes:Buffer.from(notes).toString('base64')}
+
+# Show the channel and last promoted labels, including a live label after
+# rollback. Never emit the internal path, port or approval fingerprint.
+listing = (target) ->
+  {marker,id} = target
+  """
+  #{ubuntu.runtime(marker)}
+  test "$(cat owner)" = #{id}
+  exec 9<deploy.lock
+  flock -sn 9
+  #{ubuntu.timeline}
+  events | awk '{if ($6!="") {v[$3]=$6; note[$3]=$7} print $3,$4,(v[$3]?v[$3]:"-"),(note[$3]?note[$3]:"-")}' | tail -25 | tac
+  if pending; then
+    read -r prior port commit version note nonce < candidate
+    test "$prior" = "$(revision)" || exit 79
+    echo "candidate $commit $version $note $(sha256sum candidate | cut -d' ' -f1)"
+  fi
+  """
+
+# Bind an operator decision to the exact candidate, including an attempt
+# nonce. Rebuilding the same version after discard invalidates old approvals.
+manage = (action,host,target,io,check) ->
+  {say,ask,run} = io
+  rows = run(target,'version report',listing(target)).split '\n'
+  say host + ' · production and private testing'
+  forEvery row,index in rows
+    [ref,commit,version,encoded,hash] = row.split ' '
+    pending = ref is 'candidate'
+    unless /^[a-f0-9]{40,64}$/.test(commit) and (if pending then index > 0 and index is rows.length - 1 and /^[a-f0-9]{64}$/.test(hash) otherwise /^r[1-9]\d*$/.test(ref))
+      panic make Error 'Invalid release report'
+    label = if index is 0 then 'LIVE' otherwise if pending then 'PRIVATE' otherwise 'PAST'
+    line = label.padEnd(9) + ref.padEnd(11) + commit.slice(0,12)
+    unless version is '-'
+      note = Buffer.from(encoded,'base64').toString()
+      unless versionPattern.test(version) and notePattern.test(note)
+        panic make Error 'Invalid release notes'
+      line += "  v#{version} · #{note}"
+    say line
+    if pending
+      token = hash
+      selected = version
+  unless token
+    say 'No private candidate. In the project folder choose stage to prepare a release.'
+    return action is 'releases'
+  if action is 'releases'
+    say "Next · earvin promote #{host} or earvin discard #{host}"
+    return yes
+  return yes unless (waitForIt ask "Type the exact domain to #{action} v#{selected}") is host
+  run target,'candidate decision',ubuntu.decide(host,target,token,action)
+  say "Release #{selected} · " + (if action is 'promote' then 'promoted' otherwise 'discarded')
+  check host,target,io
+
+share {prepare,manage}

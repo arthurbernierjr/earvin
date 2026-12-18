@@ -1,0 +1,374 @@
+# Use real shallow Git packs, an operator home, SQLite and a disposable
+# PostgreSQL cluster. Keep SSH simulated so no fixture can reconfigure a VM.
+grab fs from 'node:fs'
+grab {test} from 'node:test'
+grab {join} from 'node:path'
+grab {tmpdir} from 'node:os'
+grab assert from 'node:assert/strict'
+grab {execFileSync} from 'node:child_process'
+grab {DatabaseSync} from 'node:sqlite'
+grab {withPostgres} from './acceptance/postgres'
+grab {binaries} from './acceptance/runtime'
+
+# A real first deployment supplies the identity and slot type. Feed the
+# capture protocol back through the same menu as the owner's terminal.
+fixture = (t,recipe,extra = '') ->
+  {guide} = require '../dist/cli/guide'
+  home = fs.mkdtempSync join(tmpdir(),'guided-rescue-')
+  t.after -> fs.rmSync home,{recursive:yes,force:yes}
+  forEvery envName in ['EARVIN_SOURCE_URI','EARVIN_RESTORE_URI']
+    do (envName) ->
+      before = process.env[envName]
+      thanos process.env[envName]
+      t.after ->
+        if before then process.env[envName] = before otherwise thanos process.env[envName]
+  prior = process.env.EARVIN_BACKUP_DIR
+  thanos process.env.EARVIN_BACKUP_DIR
+  t.after ->
+    if prior then process.env.EARVIN_BACKUP_DIR = prior otherwise thanos process.env.EARVIN_BACKUP_DIR
+  key = join home,'identity'
+  fs.writeFileSync key,'test'
+  root = join home,'work'
+  fs.mkdirSync root
+  host = 'rescue.example.test'
+  source = "app =\n  recipe: '#{recipe}'\n  origin: 'https://#{host}'\n  repository: 'test/shop'\n" + extra + 'share app\n'
+  fs.writeFileSync join(root,'earvin.mamba'),source
+  fs.writeFileSync join(root,'package.json'),JSON.stringify({scripts:{build:'build',start:'run'},dependencies:{'@codecomeup/kofu':'1'}})
+  git = (args,input) -> execFileSync 'git',['-c','user.email=test@example.invalid','-c','user.name=Fixture','-c','core.hooksPath=/dev/null'].concat(args),{cwd:root,input}
+  if extra.includes 'API_TOKEN'
+    fs.writeFileSync join(root,'.gitignore'),'/secrets.mamba\n'
+    fs.writeFileSync join(root,'secrets.mamba'),"secrets =\n  API_TOKEN: 'private-token'\nshare secrets\n"
+  if extra.includes('external-postgres') or extra.includes('mongodb')
+    field = if extra.includes('mongodb') then 'MONGO_URI' otherwise 'POSTGRES_URI'
+    fs.writeFileSync join(root,'.gitignore'),'/secrets.mamba\n'
+    fs.writeFileSync join(root,'secrets.mamba'),"secrets =\n  #{field}: 'fixture'\nshare secrets\n"
+  git ['init','-qb','main']
+  git ['commit','--allow-empty','-qm','parent']
+  git ['add','.']
+  git ['commit','-qm','live']
+  sha = git(['rev-parse','HEAD']).toString().trim()
+  pack = git ['pack-objects','--stdout'],git(['rev-list','--objects','--no-object-names','--no-walk','HEAD'])
+  wire = [sha,pack.toString('base64'),'','','none','','END']
+  profile = join home,'.config/earvin/hosts',host + '.json'
+  prompts = []
+  steps = []
+  lines = []
+  state = {health:'ready',deploy:'ssh-ed25519 AAAA earvin'}
+  io =
+    home:home
+    say: (text) -> lines.push text
+    ask: -> prompts.shift()
+    pack: -> Buffer.alloc 0
+    run: (target,label,command,input) ->
+      execFileSync 'bash',['-n'],{input:command}
+      if input?.file
+        input = fs.readFileSync input.file
+      steps.push {label,command,input}
+      return wire.join('\n') if label is 'backup capture'
+      return state.deploy if label is 'read deploy key'
+      return "Commit #{sha}\nPM2 online\nApp #{state.health}\nNGINX active\nSite responding" if label is 'health report'
+      ''
+  invoke = (name,answers...) ->
+    prompts = answers
+    if name is 'menu'
+      return guide root,[],io
+    guide name,[host],io
+  waitForIt invoke 'menu','192.0.2.2',key,host,'ready'
+  folder = join home,'.local/share/earvin/backups',host
+  restore = -> invoke 'restore','Fresh Ubuntu','192.0.2.3',key,host
+  {io,home,folder,host,invoke,profile,wire,steps,lines,state,restore,root,sha}
+
+
+# Drive the project and domain menus separately. A previously displayed
+# version must never be accepted as authority to promote another ticket.
+test 'stage, list, explicitly approve or discard a private release', (t) ->
+  {io,invoke,host,sha,lines,steps} = waitForIt fixture t,'node'
+  report = "r2 #{sha} - -\nr1 #{sha} 1.0.0 Zmlyc3Q="
+  real = io.run
+  io.run = (target,label,cmd,data) ->
+    result = real target,label,cmd,data
+    if label is 'version report' then report otherwise result
+  assert.ok waitForIt invoke 'releases'
+  assert.equal waitForIt invoke('promote'),no
+  assert.ok waitForIt invoke 'menu','releases'
+  waitForIt assert.rejects invoke('menu','stage','01.0.1'),/major/
+  waitForIt assert.rejects invoke('menu','stage','1.0.1','bad\nnote'),/printable/
+  assert.ok waitForIt invoke 'menu','stage','1.0.1','First build','cancel'
+  report += "\ncandidate #{sha} 1.0.1 cmVhZHk= " + 'a'.repeat(64)
+  assert.ok waitForIt invoke 'menu','stage','1.0.1','ready',host
+  assert.ok steps.some (item) -> item.label is 'stage release'
+  assert.ok lines.some (line) -> line.includes('PRIVATE') and line.includes('ready')
+  assert.ok waitForIt invoke 'menu','promote','cancel'
+  assert.ok waitForIt invoke 'promote',host
+  assert.ok waitForIt invoke 'discard',host
+  assert.equal steps.filter((item) -> item.label is 'candidate decision').length,2
+  report = "r1 #{sha} 1.0.0 Cg=="
+  waitForIt assert.rejects invoke('releases'),/Invalid release notes/
+  report = 'invalid'
+  waitForIt assert.rejects invoke('releases'),/Invalid release report/
+  waitForIt assert.rejects require('../dist/cli/versions').prepare({marker:'legacy'},io),/Stage a guided/
+
+# Static staging only prepares files. Verify that neither staging nor
+# withdrawing them mutates the PM2 process list on a shared machine.
+test 'a staged static directory never registers a worker', (t) ->
+  {io,invoke,host,steps,sha} = waitForIt fixture t,'static'
+  real = io.run
+  io.run = (target,label,cmd,data) ->
+    result = real target,label,cmd,data
+    if label is 'version report'
+      return "r1 #{sha} - -\ncandidate #{sha} 2.0.1 c2FsZQ== " + 'c'.repeat(64)
+    result
+  assert.ok waitForIt invoke 'menu','stage','2.0.1','sale',host
+  assert.ok waitForIt invoke 'discard',host
+  forEvery label in ['stage release','candidate decision']
+    assert.doesNotMatch steps.find((s) -> s.label is label).command,/pm2 (save|start|delete)/
+
+# Simulate losing both the VM and its saved profile. Neither is required
+# to select, authenticate, inspect or export a recovery point.
+test 'offline restore keeps secrets out of Git and protects previous exports', (t) ->
+  {io,home,folder,host,invoke,profile,wire,steps,lines,restore,sha} = waitForIt fixture t,'static'
+  waitForIt assert.rejects invoke('restore'),/No recovery points/
+  fs.chmodSync folder,493
+  waitForIt assert.rejects invoke('backup'),/permissions/
+  fs.chmodSync folder,448
+  saved = JSON.parse fs.readFileSync(profile)
+  fs.writeFileSync profile,JSON.stringify(Object.assign({},saved,{marker:''}))
+  waitForIt assert.rejects invoke('backup'),/managed Node/
+  fs.writeFileSync profile,JSON.stringify(Object.assign({},saved,{kind:'unknown'}))
+  waitForIt assert.rejects invoke('backup'),/managed Node/
+  fs.writeFileSync profile,JSON.stringify(saved)
+  waitForIt invoke 'menu','backup'
+  file = join folder,fs.readdirSync(folder)[0]
+  assert.equal fs.statSync(file).mode & 511,384
+  original = fs.readFileSync file
+  assert.ok not original.includes sha
+  fs.writeFileSync file,original.subarray(1)
+  waitForIt assert.rejects invoke('backup-verify'),/authentication/
+  fs.writeFileSync file,original
+  fs.unlinkSync profile
+  count = steps.length
+  assert.ok waitForIt invoke 'backup-verify'
+  waitForIt invoke 'restore','Cancel'
+  waitForIt invoke 'restore','Local folder',''
+  dest = join home,'private'
+  waitForIt invoke 'restore','Local folder',dest,'wrong'
+  assert.ok not fs.existsSync(dest)
+  waitForIt invoke 'restore','Local folder',dest,host
+  assert.equal fs.statSync(dest).mode & 511,448
+  assert.ok fs.existsSync join(dest,'project/earvin.mamba')
+  waitForIt assert.rejects invoke('restore','Local folder',dest),/new absolute/
+  assert.equal steps.length,count
+  assert.ok waitForIt restore()
+  assert.ok fs.existsSync profile
+  waitForIt invoke 'backup'
+  waitForIt invoke 'backup-verify','cancel'
+  # Use copies with distinct filename dates to exercise paging. The
+  # authenticated timestamp in each verified result must stay original.
+  forEvery year in [2001..2005]
+    fs.copyFileSync file,join(folder,String(year) + file.split('/').pop().slice(4))
+  pages = ['Older','Newer']
+  io.ask = (title,choices) -> pages.shift() or choices[1]
+  assert.ok waitForIt invoke 'backup-verify'
+  assert.ok not pages.length
+
+# A manifest stored only on the operator workstation is absent from
+# the packed Git tree. Never advertise that copy as recoverable.
+test 'an external pinned manifest requires a tracked recipe for backup', (t) ->
+  {invoke,wire,folder,root} = waitForIt fixture t,'static'
+  parent = execFileSync('git',['rev-parse','HEAD^'],{cwd:root}).toString().trim()
+  objects = execFileSync 'git',['rev-list','--objects','--no-object-names',parent],{cwd:root}
+  wire[0] = parent
+  wire[1] = execFileSync('git',['pack-objects','--stdout'],{cwd:root,input:objects}).toString 'base64'
+  waitForIt assert.rejects invoke('backup'),/external pinned manifest/
+  assert.deepEqual fs.readdirSync(folder),[]
+
+# Reject malformed captures before advertising a recovery point. Prove
+# verification errors leave the prior backup directory intact.
+test 'bad capture frames, missing Git data and inconsistent settings fail closed', (t) ->
+  {invoke,wire,folder} = waitForIt fixture t,'node'
+  forEvery [index,value,reason] in [[6,'oops',/incomplete/],[1,'*',/encoding/],[1,'AAAA',/with git/],[4,'sqlite',/identity/],[5,'AAAA',/Unexpected database/]]
+    before = wire[index]
+    wire[index] = value
+    waitForIt assert.rejects invoke('backup'),reason
+    wire[index] = before
+    assert.deepEqual fs.readdirSync(folder),[]
+
+# A recovery can be cancelled before provisioning. If health fails, the
+# existing local profile still directs check and monitor to the old host.
+test 'SQLite copy, restored settings and fresh-host checks', (t) ->
+  {sqliteCopy} = require '../dist/cli/snapshot'
+  {home,invoke,wire,profile,steps,restore,state,host,lines} = waitForIt fixture t,'node',"  database: 'sqlite'\n  secrets: ['API_TOKEN']\n  access: 'deploy-key'\n"
+  wire[3] = Buffer.from("API_TOKEN='private-token'\nSQLITE_FILE=/data\n").toString('base64')
+  wire[4] = 'sqlite'
+  waitForIt assert.rejects invoke('backup'),/integrity/
+  file = join home,'source.sqlite'
+  db = make DatabaseSync file
+  db.exec 'PRAGMA journal_mode=WAL; CREATE TABLE orders (n INTEGER); INSERT INTO orders VALUES (17)'
+  waitForIt sqliteCopy file,fs.createWriteStream(join(home,'snapshot'))
+  wire[5] = fs.readFileSync(join(home,'snapshot')).toString('base64')
+  db.close()
+  waitForIt invoke 'backup'
+  original = fs.readFileSync profile
+  state.health = 'down'
+  assert.equal waitForIt restore(),no
+  assert.deepEqual fs.readFileSync(profile),original
+  state.health = 'ready'
+  state.deploy = 'bad'
+  waitForIt assert.rejects restore(),/public key/
+  state.deploy = 'ssh-ed25519 AAAA earvin'
+  assert.ok waitForIt restore()
+  assert.match lines.join('\n'),/Before your next/
+  assert.match steps.findLast((step) -> step.label is 'Ubuntu installation').command,/test ! -e \/opt\/earvin-sites\/[a-f0-9]+ &&/
+  assert.equal steps.findLast((step) -> step.label.startsWith('fetch,')).input.toString(),"API_TOKEN='private-token'\n"
+  assert.doesNotMatch steps.findLast((step) -> step.label.startsWith('fetch,')).command,/fetch origin/
+  copy = join home,'copy.sqlite'
+  fs.writeFileSync copy,steps.findLast((step) -> step.label is 'recover database').input
+  db = make DatabaseSync copy
+  assert.equal db.prepare('SELECT n FROM orders').get().n,17
+  db.close()
+
+# Restore an actual pg_dump from a disposable cluster and check the new
+# deploy receives only declared user values. Kofu settings are regenerated
+# from the protected copy and must not be duplicated on the command line.
+test 'PostgreSQL and managed credentials survive a guided replacement', (t) ->
+  {home,invoke,wire,steps,lines,restore,root,profile} = waitForIt fixture t,'kofu',"  database: 'postgres'\n"
+  wire[4] = 'postgres'
+  waitForIt assert.rejects invoke('backup'),/managed settings/
+  wire[2] = Buffer.from('KOFU_SESSION_KEY=private-value\nPOSTGRES_URI=local\n').toString('base64')
+  wire[3] = wire[2]
+  waitForIt assert.rejects invoke('backup'),/PostgreSQL archive/
+  waitForIt withPostgres binaries(), (env) ->
+    wire[5] = execFileSync('pg_dump',['-Fc',env.POSTGRES_URI]).toString 'base64'
+    waitForIt invoke 'backup'
+    assert.ok waitForIt restore()
+    assert.equal steps.findLast((step) -> step.label.startsWith('database and')).input.toString(),'KOFU_SESSION_KEY=private-value\n'
+    assert.match steps.findLast((step) -> step.label is 'recover database').command,/pg_restore --single-transaction/
+    assert.doesNotMatch lines.join('\n'),/private-value/
+
+
+# Exercise a genuine earlier envelope, a truncated stream and a valid
+# stream stored under the wrong digest. Keep separate scratch destinations.
+test 'streaming recovery accepts v1 and rejects damaged files', (t) ->
+  {home,host,invoke,profile,wire,folder} = waitForIt fixture t,'static'
+  {encrypt,loadKey} = require '../dist/engine/vault'
+  {digest} = require '../dist/engine/source'
+  streams = require '../dist/cli/streams'
+  waitForIt invoke 'backup'
+  key = loadKey join(home,'.config/earvin/keys',host + '.key')
+  name = fs.readdirSync(folder)[0]
+  file = join folder,name
+  fail = (path) -> streams.openPoint(fs.mkdtempSync(join(home,'bad-')),path,key,'wrong')
+  waitForIt assert.rejects fail(file),/authentication/
+  bytes = fs.readFileSync file
+  fs.writeFileSync file,bytes.subarray(0,-2)
+  waitForIt assert.rejects fail(file),/authentication/
+  fs.writeFileSync file,'x'
+  waitForIt assert.rejects fail(file),/authentication/
+  fs.unlinkSync file
+  {id} = JSON.parse fs.readFileSync profile
+  old = encrypt key,Buffer.from(wire.join('\n')),Buffer.alloc(0),{format:'guided-v1',host,id}
+  fs.writeFileSync join(folder,name.slice(0,25) + digest(old) + '.earvin'),old
+  assert.ok waitForIt invoke 'backup-verify'
+  fs.writeFileSync file,'a'.repeat(1048577)
+  assert.throws (-> streams.split home,file,yes),/Oversized/
+
+# One uploaded object exceeds the former total backup ceiling. Drive
+# the actual descriptor path, then compare a byte at the far end and
+# check that an unsafe symbolic link cannot reach the restore target.
+test 'large upload and regular files restore outside the Git checkout', (t) ->
+  {io,home,host,invoke,wire,steps,restore} = waitForIt fixture t,'node',"  uploads: yes\n"
+  src = join home,'media'
+  fs.mkdirSync src
+  big = join src,'a real photo'
+  fd = fs.openSync big,'wx'
+  fs.writeSync fd,Buffer.from('END'),0,3,80*1024*1024
+  fs.closeSync fd
+  original = io.run
+  io.run = (target,label,cmd,input,out) ->
+    return original(target,label,cmd,input) unless label is 'backup capture'
+    fs.writeFileSync out,wire.join('\n') + '\n'
+    execFileSync 'bash',['-euc','tar --format=ustar -cf - . | base64 -w0'],{cwd:src,stdio:['ignore',out,'pipe']}
+    fs.writeFileSync out,'\n'
+    ''
+  waitForIt invoke 'backup'
+  dest = join home,'export'
+  waitForIt invoke 'restore','Local folder',dest,host
+  copy = join dest,'uploads','a real photo'
+  assert.equal fs.statSync(copy).size,fs.statSync(big).size
+  execFileSync 'cmp',[big,copy]
+  assert.ok waitForIt restore()
+  assert.ok steps.some (s) -> s.label is 'recover uploads'
+  fs.unlinkSync big
+  fs.symlinkSync '/etc/hostname',big
+  waitForIt assert.rejects invoke('backup'),/regular uploaded/
+  {recognize} = require '../dist/cli/recipes'
+  assert.throws (-> recognize(src,{}, {recipe:'node',repository:'a/b',uploads:yes,secrets:['UPLOAD_DIR']})),/UPLOAD_DIR/
+
+# Only explicitly matched databases may be captured. A new name is required
+# for recovery, and a second attempt must leave an existing database alone.
+test 'external PostgreSQL round-trip never drops the source', (t) ->
+  {invoke,wire,host,steps,restore,home} = waitForIt fixture t,'node',"  database: 'external-postgres'\n"
+  adapter = require '../dist/cli/external'
+  assert.throws (-> adapter.connection 'external-postgres','https://test/sample'),/Check/
+  assert.throws (-> adapter.connection 'external-postgres','postgres://a:b@localhost:5555/sample?options=bad'),/Check/
+  waitForIt withPostgres binaries(), (env) ->
+    sql = (uri,query) -> execFileSync('psql',[uri,'-XAtqc',query]).toString().trim()
+    source = env.POSTGRES_URI.replace '/postgres?','/shop?'
+    sql env.POSTGRES_URI,'CREATE DATABASE shop'
+    sql source,'CREATE TABLE orders(n integer); INSERT INTO orders VALUES(99)'
+    wire[3] = Buffer.from("POSTGRES_URI='#{source}'\n").toString 'base64'
+    wire[4] = 'external-postgres'
+    wire.push '',''
+    waitForIt assert.rejects invoke('backup'),/EARVIN_SOURCE_URI/
+    process.env.EARVIN_SOURCE_URI = source
+    waitForIt invoke 'backup'
+    process.env.EARVIN_RESTORE_URI = source
+    waitForIt assert.rejects invoke('restore','External database'),/different/
+    target = source.replace '/shop?','/shop_recovered?'
+    process.env.EARVIN_RESTORE_URI = target
+    waitForIt invoke 'restore','External database','cancel'
+    waitForIt invoke 'restore','External database',host
+    assert.equal sql(target,'SELECT n FROM orders'),'99'
+    waitForIt assert.rejects invoke('restore','External database',host),/createdb failed/
+    assert.equal sql(source,'SELECT n FROM orders'),'99'
+    assert.ok waitForIt invoke 'restore','Fresh Ubuntu','cancel'
+    assert.ok waitForIt invoke 'restore','Fresh Ubuntu','shop_recovered','192.0.2.3',join(home,'identity'),host
+    assert.ok steps.findLast((s) -> s.label.startsWith('fetch,')).input.includes target
+
+# The temporary MongoDB listens on loopback only. Import one document
+# through the official tools and prove namespace remapping preserves it.
+test 'external MongoDB recovers to a fresh namespace', (t) ->
+  {invoke,wire,host,home,lines} = waitForIt fixture t,'node',"  database: 'mongodb'\n"
+  {choosePort} = require './acceptance/runtime'
+  {spawn} = require 'node:child_process'
+  {once} = require 'node:events'
+  {setTimeout:pause} = require 'node:timers/promises'
+  port = waitForIt choosePort()
+  previous = process.env.PATH
+  process.env.PATH = join(__dirname,'../artifacts/tools/mongo') + ':' + previous
+  t.after -> process.env.PATH = previous
+  folder = join home,'mongo'
+  fs.mkdirSync folder
+  child = spawn 'mongod',['--dbpath',folder,'--bind_ip','127.0.0.1','--port',String(port),'--quiet'],{stdio:'ignore'}
+  attempt
+    uri = "mongodb://127.0.0.1:#{port}/shop"
+    waitForIt pause 600
+    execFileSync 'mongoimport',['--uri',uri,'-c','orders'],{input:'{"n":42}\n',stdio:['pipe','ignore','pipe']}
+    wire[3] = Buffer.from("MONGO_URI='#{uri}'\n").toString 'base64'
+    wire[4] = 'mongodb'
+    wire.push '',''
+    process.env.EARVIN_SOURCE_URI = uri
+    waitForIt invoke 'backup'
+    process.env.EARVIN_RESTORE_URI = uri + '_copy'.repeat(8)
+    waitForIt invoke 'restore','External database',host
+    db = lines.at(-1).split(' ')[1].split('.')[0]
+    process.env.EARVIN_RESTORE_URI = uri.replace('/shop','/' + db)
+    adapter = require '../dist/cli/external'
+    assert.equal adapter.connection('mongodb',process.env.EARVIN_RESTORE_URI).name,db
+    doc = execFileSync 'mongoexport',['--quiet','--uri',uri.replace('/shop','/' + db),'-c','orders']
+    assert.equal JSON.parse(doc).n,42
+  regardless
+    if child.exitCode is nothing
+      done = once child,'exit'
+      child.kill 'SIGTERM'
+      waitForIt done

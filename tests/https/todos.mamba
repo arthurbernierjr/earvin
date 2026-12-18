@@ -1,0 +1,224 @@
+# Exercise the full task board through signed releases on a private test domain.
+# Keep independent Kofu viewers and three browser widths active across
+# promotion, rollback and a database restart. Competing edits must yield
+# one winning revision. Fresh HTTPS sockets check that /api/board appears
+# only after B's route refresh and closes as soon as A is restored.
+grab assert from 'node:assert/strict'
+grab fs from 'node:fs'
+grab https from 'node:https'
+grab {promisify} from 'node:util'
+grab {spawn, execFile, execFileSync} from 'node:child_process'
+grab {join} from 'node:path'
+grab {tmpdir} from 'node:os'
+grab {once} from 'node:events'
+grab {traffic} from '../../dist/engine/traffic'
+grab {operate} from '../../dist/engine/domain'
+grab {awaitChange} from '../../dist/engine/nginx'
+grab {choosePort} from '../acceptance/runtime'
+grab {withStore, setup} from '../acceptance/private'
+grab {chromium} from 'playwright'
+grab {viewer} from '../acceptance/tasks'
+
+work = tmpdir()
+dir = join work, 'edge'
+bundle = join work, 'bundle'
+origin = 'https://todos.earvin.test'
+release = (name) ->
+  {digest, provenance} = JSON.parse fs.readFileSync join(bundle, name + '.json')
+  assert.equal provenance.candidate.origin, origin
+  {digest, fingerprint: provenance.plan, archive: join(bundle,name + '.earvin'), publicKey: join(bundle,'trusted.pem')}
+
+# Resolve the signed test origin only inside the disposable network.
+dnsServer = (token) ->
+  args = ['--no-daemon','--conf-file=/dev/null','--no-hosts','--no-resolv','--bind-interfaces','--listen-address=127.0.0.1','--address=/todos.earvin.test/127.0.0.1','--local=/earvin.test/','--txt-record=_earvin.todos.earvin.test,' + token,'--cache-size=0']
+  server = spawn '/usr/sbin/dnsmasq', args, stdio: ['ignore','ignore','pipe']
+  waitForIt once server.stderr, 'data'
+  assert.equal server.exitCode, nothing
+  server
+
+stop = (child) ->
+  if child?.kill()
+    waitForIt once child, 'exit'
+
+waitForIt withStore (env, outage) ->
+  a = release 'tasks-a'
+  b = release 'tasks-b'
+  waitForIt setup a, env
+  store = join work, 'store'
+  port = Number waitForIt choosePort()
+  open = -> traffic port, a.publicKey, env, undefined, {store}
+  session = open()
+  edge = dns = browser = nothing
+  attempt
+    waitForIt session.stage a
+    waitForIt session.promote a.digest
+    record = waitForIt operate ['init',dir,origin,String(port),'127.0.0.1']
+    dns = waitForIt dnsServer record.TXT.value
+    edge = spawn process.env.EARVIN_NGINX, ['-p',dir + '/','-c','edge.conf'], stdio: 'inherit'
+    waitForIt awaitChange (-> fs.existsSync join(dir,'edge.pid')), 3000
+    redirect = waitForIt fetch 'http://todos.earvin.test/tasks/done?q=1', redirect: 'manual'
+    assert.equal redirect.status, 308
+    assert.equal redirect.headers.get('location'), origin + '/tasks/done?q=1'
+    assert.equal (waitForIt fetch 'http://127.0.0.1/').status, 421
+    assert.equal (waitForIt fetch session.origin, headers: {'X-Earvin-Site':'https://other.test'}).status, 421
+    # Use the exact command that the service manager will start on a timer.
+    cli = join __dirname, '../../dist/cli/earvin.js'
+    invoke = (action) -> JSON.parse execFileSync process.execPath, [cli,'domain',action,dir]
+    # Let Node receive the retiring NGINX worker's socket-close events
+    # while the CLI waits for the new worker. Never retry a POST.
+    renew = ->
+      result = waitForIt promisify(execFile) process.execPath, [cli,'domain','renew',dir]
+      JSON.parse result.stdout
+    assert.equal invoke('check').verified, yes
+    first = invoke 'renew'
+    assert.equal first.state, 'activated'
+    assert.equal invoke('renew').state, 'current'
+    assert.equal invoke('probe').routes, 'verified'
+    forEvery path in ['/orders','/api/items','/_kofu/actions/unknown.name','/_wardell/live','/tasks/secret']
+      assert.equal (waitForIt fetch origin + path).status, 404, path
+    # Connection: close can still borrow a pooled socket that belonged
+    # to a retired worker. Disable pooling for this one-use observation.
+    board = ->
+      reply = waitForIt make Promise (resolve, reject) ->
+        req = https.get origin + '/api/board', {agent: no, signal: AbortSignal.timeout(3000)}, resolve
+        req.on 'error', reject
+      parts = []
+      reply.on 'data', (bytes) -> parts.push bytes
+      waitForIt once reply, 'end'
+      {status: reply.statusCode, body: Buffer.concat(parts).toString()}
+    assert.equal (waitForIt board()).status, 404
+    one = waitForIt viewer origin
+    two = waitForIt viewer origin
+    task = waitForIt one 'addTodo', title: 'Private'
+    assert.deepEqual waitForIt two('listTodos'), []
+    waitForIt two 'removeTodo', task, 409
+    waitForIt one 'addTodo', {title: ' '}, 400
+    waitForIt one 'removeTodo', task, 403, 'https://other.test'
+    assert.deepEqual waitForIt one('listTodos'), [task]
+    # Exercise pooled connections with two signed owners at the same time.
+    # A batch started after a successful edit must always see its revision.
+    batch = (expected) ->
+      calls = [one, two, one, two, two, one]
+      lists = waitForIt Promise.all (call('listTodos') forEvery call in calls)
+      assert.deepEqual lists, [[expected],[],[expected],[],[],[expected]]
+    waitForIt batch task
+    done = waitForIt one 'setDone', {id:task.id,revision:task.revision,done:yes}
+    assert.equal done.revision, task.revision + 1
+    waitForIt batch done
+    race = (title) -> one 'renameTodo', {id:done.id,revision:done.revision,title}, [200,409]
+    replies = waitForIt Promise.all [race('North'), race('South')]
+    assert.deepEqual replies.map((reply) -> reply.status).sort(), [200,409]
+    winner = replies.find((reply) -> reply.status is 200).data
+    assert.equal winner.revision, done.revision + 1
+    waitForIt batch winner
+    present 'PASS simultaneous sessions and immediate post-edit list freshness'
+    present 'PASS Todo HTTPS, signed routes, origin and viewer isolation'
+
+    # Keep all three browsers open during both traffic changes.
+    browser = waitForIt chromium.launch()
+    boards = []
+    errors = []
+    forEvery width in [1440,834,390]
+      context = waitForIt browser.newContext viewport: {width, height: 900}
+      context.on 'weberror', (issue) -> errors.push issue.error().message
+      page = waitForIt context.newPage()
+      page.setDefaultTimeout 8000
+      waitForIt page.goto origin
+      waitForIt page.waitForSelector '[data-build="tasks-a"]'
+      waitForIt page.waitForSelector '.empty'
+      title = "Task #{width}"
+      waitForIt page.fill '[aria-label="New task"]', title
+      waitForIt page.click '.compose button'
+      waitForIt page.waitForSelector '.title'
+      assert.equal waitForIt page.textContent('.title'), title
+      if width is 1440
+        peer = waitForIt context.newPage()
+        peer.setDefaultTimeout 8000
+        waitForIt peer.goto origin
+        waitForIt peer.waitForSelector '.title'
+      boards.push {page, width, title}
+    waitForIt session.stage b
+    assert.equal (waitForIt session.promote b.digest).observed, b.digest
+    # Added paths require an owner refresh, even with an unexpired leaf.
+    assert.equal (waitForIt board()).status, 404
+    updated = waitForIt renew()
+    assert.equal updated.fingerprint, first.fingerprint
+    assert.equal updated.state, 'activated'
+    # No retry window after renew. Every fresh socket must see B's route.
+    forEvery sample in [1..12]
+      reply = waitForIt board()
+      assert.equal reply.status, 200
+      assert.deepEqual JSON.parse(reply.body), {name: 'Tasks'}
+    # B edits the same task while A is retained for rollback.
+    newer = waitForIt one 'setDone', {id:winner.id,revision:winner.revision,done:no}
+    forEvery {page, width, title} in boards
+      waitForIt page.click "[aria-label='Edit #{title}']"
+      waitForIt page.fill '[aria-label="Rename task"]', "Finish #{title}"
+      waitForIt page.click 'button:has-text("Save")'
+      waitForIt page.waitForSelector '.title'
+      assert.equal waitForIt page.textContent('.title'), "Finish #{title}"
+      waitForIt page.click 'input[type=checkbox]'
+      waitForIt page.waitForSelector '.count:has-text("1 of 1 done")'
+      waitForIt page.click 'button:has-text("Active")'
+      waitForIt page.waitForURL origin + '/tasks/active'
+      waitForIt page.waitForSelector '.empty'
+      waitForIt page.click 'button:has-text("Done")'
+      waitForIt page.waitForURL origin + '/tasks/done'
+      response = waitForIt page.reload()
+      assert.ok (waitForIt response.text()).includes("Finish #{title}")
+      waitForIt page.waitForSelector '[data-build="tasks-b"]'
+      waitForIt page.waitForSelector 'input:checked'
+      waitForIt page.screenshot path: join('artifacts','https',"todo-#{width}.png")
+    waitForIt peer.click '[aria-label="Remove Task 1440"]'
+    waitForIt peer.waitForSelector '[role=alert]'
+    waitForIt peer.click 'button:has-text("Reload list")'
+    waitForIt peer.waitForSelector '.title:has-text("Finish Task 1440")'
+    present 'PASS hydrated Todo edits across promotion, deep links and stale tab recovery'
+    review = waitForIt session.plan a.digest
+    assert.equal (waitForIt session.confirm review.approval).observed, a.digest
+    # The outer listener still allows the B-only path. A must deny it.
+    assert.equal (waitForIt fetch session.origin + '/api/board').status, 200
+    assert.equal (waitForIt board()).status, 404
+    assert.equal (waitForIt renew()).state, 'activated'
+    waitForIt one 'renameTodo', {id:winner.id,revision:winner.revision,title:'Stale'}, 409
+    waitForIt batch newer
+    present 'PASS one concurrent edit won and rollback rejected a stale revision'
+    present 'PASS adding a route requires an edge refresh, rollback closes it immediately'
+    waitForIt session.stop()
+    waitForIt outage -> nothing
+    session = open()
+    review = waitForIt session.plan()
+    waitForIt session.confirm review.approval
+    assert.equal (waitForIt session.diagnose()).serving, a.digest
+    assert.equal invoke('probe').routes, 'verified'
+    forEvery {page, width, title} in boards
+      waitForIt page.reload()
+      waitForIt page.waitForSelector '[data-build="tasks-a"]'
+      waitForIt page.waitForSelector 'input:checked'
+      assert.equal waitForIt page.textContent('.title'), "Finish #{title}"
+      waitForIt page.click 'button:has-text("All")'
+      waitForIt page.waitForURL origin + '/'
+      waitForIt page.click "[aria-label='Remove Finish #{title}']"
+      waitForIt page.waitForSelector '.empty'
+      waitForIt page.reload()
+      waitForIt page.waitForSelector '.count:has-text("0 of 0 done")'
+      present "PASS #{width}px Todo CRUD, filters, rollback and PostgreSQL restart"
+    assert.deepEqual errors, []
+    # Restart both configurations equally and verify the public surface.
+    restart = (next) ->
+      waitForIt stop edge
+      fs.writeFileSync join(dir,'edge.conf'), next
+      edge = spawn process.env.EARVIN_NGINX, ['-p',dir + '/','-c','edge.conf'], stdio:'inherit'
+      waitForIt awaitChange (-> fs.existsSync join(dir,'edge.pid')), 3000
+      assert.equal invoke('probe').routes, 'verified'
+    if process.env.EARVIN_COMPARE_TODO is 'yes'
+      waitForIt require('../../benchmarks/compare-edge').compare origin, dir, restart
+    otherwise if process.env.EARVIN_BENCH_HTTPS is 'yes'
+      waitForIt require('../../benchmarks/todos').compare origin
+      if process.env.EARVIN_REFERENCE
+        waitForIt require('../../benchmarks/listener').todos origin, dir, restart, env
+  regardless
+    waitForIt browser?.close()
+    waitForIt stop edge
+    waitForIt stop dns
+    waitForIt session.stop()

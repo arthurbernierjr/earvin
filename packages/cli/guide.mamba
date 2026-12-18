@@ -1,0 +1,449 @@
+# Guide an owner from a project folder to a reviewed Ubuntu deployment.
+# The operator profile lives outside the project. A domain check needs only
+# this private record and the local identity file. The SSH client protects
+# the server host key. It never forwards the local key to the app or GitHub.
+grab fs from 'node:fs'
+grab {join, resolve, dirname} from 'node:path'
+grab {isIPv4} from 'node:net'
+grab {homedir} from 'node:os'
+grab {spawnSync} from 'node:child_process'
+grab {createInterface} from 'node:readline'
+grab {readManifest} from '../engine/manifest'
+grab {readInput, digest, revision} from '../engine/source'
+grab {readSecrets,validateKeys} from './runtime-settings'
+grab {inspect} from './dns'
+grab * as ubuntu from './ubuntu'
+
+# An operator can paste an absolute identity path or a path under home.
+# Never accept arbitrary SSH arguments or print command output on failure.
+validate = (target,offline = no) ->
+  unless offline or /^[a-z_][a-z0-9_-]{0,30}$/.test(target.user) and isIPv4(target.ip) and target.key.startsWith('/') and fs.statSync(target.key).isFile()
+    panic make Error 'Use user@IPv4 and a readable private key file on this workstation'
+  unless /^[a-f0-9]{64}$/.test target.id
+    panic make Error 'Invalid operator profile'
+  target
+
+# Quote one remote command for the login shell. The recipe is made of
+# fixed operations and schema-checked identifiers. Secrets travel on stdin.
+ssh = (target, label, command, input, output) ->
+  quote = command.replaceAll "'", "'\\''"
+  # Check the port in the login shell before sudo can discard SSH_CONNECTION.
+  prefix = if label is 'UFW setup' then 'test "${SSH_CONNECTION##* }" = 22 || exit 77; ' otherwise ''
+  args = ['-F','/dev/null','-T','-o','ForwardAgent=no','-o','IdentitiesOnly=yes','-o','StrictHostKeyChecking=ask','-o','ConnectTimeout=10','-i',target.key,"#{target.user}@#{target.ip}",prefix + "sudo -n /bin/bash --norc -euo pipefail -c '#{quote}'"]
+  timeout = 1200000
+  if label is 'monitor report'
+    args[args.indexOf('StrictHostKeyChecking=ask')] = 'StrictHostKeyChecking=yes'
+    args.unshift '-o','BatchMode=yes'
+    timeout = 30000
+  options = {input,timeout,maxBuffer:8388608}
+  if output
+    options.stdio = ['ignore',output,'pipe']
+  if input?.file
+    fd = fs.openSync input.file,'r'
+    options = {timeout,stdio:[fd,'pipe','pipe']}
+  attempt
+    result = spawnSync 'ssh',args,options
+  regardless
+    fs.closeSync fd if fd
+  if result.status is 83
+    panic make Error 'PM2 could not save the private worker list. Check disk space and retry before rebooting.'
+  if result.status is 81
+    panic make Error 'A candidate already occupies the private slot. Run earvin releases before promoting or discarding it.'
+  if result.status is 82
+    panic make Error 'Choose a version that has never been promoted on this site.'
+  if result.status is 79
+    panic make Error 'The release target changed. Run earvin releases again to review the current releases.'
+  if result.status is 80
+    panic make Error 'Rollback or routing check failed. Run earvin check and inspect the previous build and NGINX before retrying.'
+  if result.status is 77
+    panic make Error 'UFW needs review. Check SSH port 22, other listeners and existing rules in the provider console. Public sites require TCP 80 and 443. Earvin does not replace custom rules.'
+  if result.status is 78
+    panic make Error 'Traffic switched but PM2 recovery could not be verified. Check the site account and disk space before rebooting.'
+  if result.status is 73
+    panic make Error 'Bind your Node server to process.env.HOST and process.env.PORT. Public listeners are not allowed.'
+  if result.status is 74
+    panic make Error 'Choose a public directory containing index.html'
+  if result.status is 75
+    panic make Error 'The candidate never became ready. Check the start script, HOST, PORT and health path.'
+  if result.status is 76
+    panic make Error 'Remove tracked secrets.mamba or environment files from the deployment commit'
+  if result.status is 72
+    panic make Error 'Certificate request failed. Check DNS, CAA, port 80 and the ACME challenge path. Inspect the Certbot log before retrying.'
+  unless result.status is 0
+    panic make Error "Stopped at #{label}. Check the SSH host key, user, private key, passwordless sudo and the host prerequisites. Remote output withheld."
+  return '' if output
+  result.stdout.toString().trim()
+
+# Pack only Node and its sibling npm distribution. No repository files,
+# npm user config, private dependencies or SSH keys belong in this stream.
+toolchain = ->
+  prefix = dirname dirname process.execPath
+  result = spawnSync 'tar', ['-C',prefix,'-cf','-','bin/node','lib/node_modules/npm'], maxBuffer:201326592
+  unless result.status is 0 and process.platform is 'linux' and process.arch is 'x64' and process.versions.node.startsWith '24.'
+    panic make Error 'Use Linux x64 with Node 24 and npm installed under the same prefix'
+  result.stdout
+
+# Upload only a small ignored file of simple, unquoted credentials. Never
+# source a shell file or allow a project to provide NODE_OPTIONS or PATH.
+environment = (root, hosting) ->
+  if hosting.environment is 'generated'
+    panic make Error 'External PostgreSQL needs .env.production' unless hosting.database is 'local-postgres'
+    return missing
+  name = '.env.production'
+  ignore = spawnSync 'git',['check-ignore','-q','--',name],cwd:root
+  unless ignore.status is 0
+    panic make Error 'Ignore .env.production in Git and keep it untracked'
+  bytes = readInput root, name
+  expected = make Set ['SECRET','KOFU_SESSION_KEY']
+  expected.add 'POSTGRES_URI' if hosting.database is 'external'
+  values = make Set()
+  forEvery line in bytes.toString().split(/\r?\n/) when line
+    pair = line.match /^([A-Z_]+)=([a-zA-Z0-9+\/=_.:@%?&~-]+)$/
+    unless pair and expected.delete(pair[1]) and not values.has(pair[2]) and pair[2].length >= 24
+      panic make Error 'Use unique unquoted credentials of at least 24 characters and only the required keys'
+    values.add pair[2]
+  panic make Error 'Incomplete .env.production' if expected.size
+  Buffer.from bytes.toString() + '\n'
+
+# Limit DNS and NGINX arguments to canonical names. Saved records may
+# predate the shared machine layout, so validate those on read as well.
+validateNames = (host,target) ->
+  target.names = target.names or [host]
+  target.expected = target.expected or []
+  if target.kind is 'node' and not /^\/(?:[a-zA-Z0-9_-][a-zA-Z0-9_.-]*(?:\/[a-zA-Z0-9_-][a-zA-Z0-9_.-]*)*\/?)?$/.test(target.health)
+    panic make Error 'Invalid saved health path'
+  if target.marker and target.marker isnt ubuntu.markerFor(host)
+    panic make Error 'Saved route does not match the hostname'
+  forEvery group in [target.names,target.expected]
+    unless Array.isArray(group) and group.length <= 20 and make Set(group).size is group.length
+      panic make Error 'Use up to twenty distinct DNS names per list'
+    forEvery name in group
+      unless typeof name is 'string' and name.length <= 253 and /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]*[a-z0-9]$/.test name
+        panic make Error 'Use lowercase DNS hostnames without wildcards, ports or trailing dots'
+  panic make Error 'Wrong saved hostname' unless target.names[0] is host
+  target
+
+# Avoid treating an arbitrary server banner as proof of a healthy site.
+# A negative result is a report with a failing exit code, not a lost log.
+check = (host, target, io, signals) ->
+  {run,say} = io
+  validateNames host,target
+  attempt
+    label = if signals then 'monitor report' otherwise 'health report'
+    output = run target,label,ubuntu.status(host,target.secure,target.id,target.marker,target.kind,target.health)
+  onFail issue
+    panic issue unless target.secure or signals
+    signals.server = 'unavailable' if signals
+    say 'Server report unavailable. Check SSH access and the saved profile.'
+    waitForIt inspect target,say,yes,no,io.read,io.visit,signals if target.secure
+    return no
+  unless /^Commit [a-f0-9]{40,64}\n(?:PM2 (online|down)\nApp (ready|down|missing assets)|Static files (ready|down))\nNGINX (active|down)\nSite (responding|down)$/.test output
+    panic make Error 'Unexpected server response. Check the saved host.' unless signals
+    signals.server = 'invalid'
+    say 'Unexpected server response. Check the saved host.'
+    return no
+  if signals
+    signals.worker = 'down' if output.includes 'PM2 down'
+    signals.app = 'down' if output.includes 'App down'
+    signals.app = 'assets' if output.includes 'missing assets'
+    signals.files = 'down' if output.includes 'Static files down'
+    signals.nginx = 'down' if output.includes 'NGINX down'
+    signals.local = 'down' if output.includes 'Site down'
+  say host + '\n' + output.replace('Site ','Local site ')
+  if target.secure
+    ok = waitForIt inspect target,say,yes,no,io.read,io.visit,signals
+  otherwise
+    say 'Private site · public DNS and HTTPS checks skipped'
+    ok = yes
+  if output.includes 'missing assets'
+    say 'Check the filenames in index.html against the files in the public commit.'
+    return no
+  ok and not output.includes ' down'
+
+grab {recognize} from './recipes'
+
+# Display only validated labels, UTC timestamps and abbreviated commits.
+# The remote snapshot digest never enters terminal output or a profile.
+releases = (command,host,target,io) ->
+  {say,ask,run} = io
+  validateNames host,target
+  [token,rows...] = run(target,'release history',ubuntu.history(target.id,target.marker)).split '\n'
+  unless /^[a-f0-9]{64}$/.test(token) and rows.length and rows[0].startsWith('live ') and rows.length <= 25
+    panic make Error 'Unexpected release history. Check the saved server.'
+  say host + ' · recent releases · UTC'
+  say 'STATE       BUILD    DATE AND TIME          ACTION     COMMIT'
+  forEvery row,index in rows
+    unless /^(live|previous|past) \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ (deploy|rollback|imported) r[1-9]\d* [a-f0-9]{40,64}$/.test row
+      panic make Error 'Invalid release record. No changes made.'
+    [state,time,action,ref,sha] = row.split ' '
+    say state.toUpperCase().padEnd(12) + ref.padEnd(9) + time.slice(0,19).replace('T',' ').padEnd(23) + action.padEnd(11) + sha.slice(0,12)
+  unless rows[1]?.startsWith 'previous '
+    say 'No previous build available. A successful update keeps the last live build.'
+    return command is 'history'
+  if command is 'history'
+    say 'Restore the previous build with earvin rollback ' + host
+    return yes
+  prior = rows[1].split(' ')[3]
+  say "Restore #{prior} with its original runtime settings. Database contents stay as they are."
+  say 'Check schema compatibility and any credentials you have rotated.'
+  return yes unless (waitForIt ask 'Type the exact domain to roll back, or Enter to cancel') is host
+  say 'Checking the previous build before switching NGINX…'
+  run target,'guided rollback',ubuntu.rollback(host,target,token)
+  say "Switched to #{prior} · checking the live site"
+  check host,target,io
+
+# Bind a recovered manifest to the same routing and database policy used
+# when the site was first installed. No SSH address enters this identity.
+identify = (config,host) ->
+  {hosting} = config
+  names = [host].concat hosting.aliases or []
+  nodeApp = config.preset is 'node'
+  id = digest JSON.stringify [config.name,host,hosting.repository,hosting.exposure,hosting.database,hosting.environment,hosting.access]
+  id = digest JSON.stringify([id,'node',config.health]) if nodeApp
+  id = digest JSON.stringify([id,config.recipe,config.database]) if config.recipe and config.preset
+  id = digest JSON.stringify([id,names]) if names.length > 1
+  id
+
+# The same routine drives an interactive terminal and the isolated test
+# transport. Only an exact domain confirmation can cross the SSH boundary.
+guide = (command, args, io) ->
+  {ask, say, run, home, pack} = io
+  folder = join home,'.config','earvin','hosts'
+  recovery = io.recovery
+  if command in ['check','history','rollback','monitor','incidents','backup','backup-verify','restore','releases','promote','discard']
+    host = args[0]
+    watching = command is 'monitor' and args.length is 2 and args[1] is '--watch'
+    unless (args.length is 1 or watching) and /^[a-z0-9][a-z0-9.-]*\.[a-z0-9-]+$/.test host
+      panic make Error "Use earvin #{command} domain.example"
+    if command in ['backup-verify','restore']
+      validateNames host,{}
+      return require('./rescue').recover command,host,nothing,io,identify,guide
+    file = join folder,host + '.json'
+    panic make Error 'No saved host. Start with earvin followed by the project folder.' unless fs.existsSync file
+    saved = validate JSON.parse(fs.readFileSync(file)),command is 'incidents'
+    if command in ['releases','promote','discard']
+      validateNames host,saved
+      return require('./versions').manage command,host,saved,io,check
+    if command is 'backup'
+      validateNames host,saved
+      return require('./rescue').recover command,host,saved,io,identify,guide
+    if command in ['monitor','watch','incidents']
+      validateNames host,saved
+      action = if watching then 'watch' otherwise command
+      return require('./incidents').observe action,host,saved,io,check
+    return check host,saved,io if command is 'check'
+    return releases command,host,saved,io
+  unless args.length is 0 or (args.length is 1 and args[0] is '--preview')
+    panic make Error 'Use earvin PATH or earvin PATH --preview'
+  root = resolve command
+  source = readInput root,'earvin.mamba'
+  inputs = {'earvin.mamba':source}
+  config = readManifest source.toString(), yes
+  if config.destination
+    config = recognize root,inputs,config.destination
+    mode = if Object.hasOwn(config,'preset') then '' otherwise ' detected'
+    say "Recipe · #{config.title}#{mode}"
+    say 'Build and test · seed PostgreSQL once · check readiness · run smoke tests' unless config.preset
+    say 'Persistent Kofu session key · browser origin from the manifest' if config.kofu
+    say 'Uploads · persistent UPLOAD_DIR · included in guided backups' if config.uploads
+    if config.database and config.database isnt 'none'
+      say 'Database · ' + (if config.database is 'mongodb' then 'MongoDB · existing service via MONGO_URI' otherwise if config.database is 'external-postgres' then 'External PostgreSQL via POSTGRES_URI' otherwise config.database + ' · on this server')
+  otherwise unless config.preset
+    say 'Kofu + Wardell · explicit release policy'
+  simple = config.preset is 'static'
+  nodeApp = config.preset is 'node'
+  {production, hosting} = config
+  host = make URL(production.origin).hostname
+  say "#{config.name} → #{host} · #{production.branch}"
+  unless hosting
+    say 'Signed project. Add this block alongside production in earvin.mamba to opt in to Git + PM2. Replace OWNER/REPO, commit and push.'
+    say "  hosting:\n    repository: 'OWNER/REPO'\n    database: 'local-postgres'\n    environment: 'generated'\n    exposure: 'private'"
+    return args[0] is '--preview'
+  local = hosting.database is 'local-postgres'
+  secure = hosting.exposure is 'https'
+  say "GitHub #{hosting.repository} · NGINX · #{hosting.exposure}"
+  if hosting.ufw
+    ports = if secure then '22, 80, 443' otherwise '22'
+    say "UFW · whole server · enable on a clean host for TCP #{ports} or check existing rules"
+  otherwise
+    say 'Firewall · leave existing settings unchanged'
+  say 'PM2 · save automatically after the traffic switch' unless simple
+  if simple
+    say 'Static site · publish ' + (config.output or 'web files at the repository root')
+  otherwise if nodeApp
+    validateKeys config.secrets
+    start = if config.entry then 'node ' + config.entry otherwise 'npm run ' + (config.start or 'start')
+    say "Node 24 · PM2 · #{start} · health #{config.health}"
+    say "Runtime settings · #{config.secrets.length} declared"
+  otherwise
+    say "Wardell + Kofu · PM2 · Database #{hosting.database} · first-install credentials #{hosting.environment}"
+  say 'Build · npm run ' + config.build if config.preset and config.build
+  names = [host].concat hosting.aliases or []
+  expected = hosting.nameservers or []
+  validateNames host,{names,expected}
+  if secure
+    say 'Public HTTPS · allow inbound TCP 80 and 443 for NGINX and certificate validation.'
+    say 'A record for each NGINX name · ' + names.join(', ')
+    say 'Edit the active DNS zone. The registrar may use a different DNS provider.'
+    say 'Wildcard DNS covers subdomains. Add the root separately.\nOnly listed names get certificates.'
+  return yes if args[0] is '--preview'
+  if hosting.commit
+    head = hosting.commit
+  otherwise
+    {head,folder: prefix} = revision root, inputs,production.branch
+    panic make Error 'Use a dedicated Git repository rooted at this project' if prefix
+  id = identify config,host
+  file = join folder,host + '.json'
+  existing = not recovery and fs.existsSync file
+  if existing
+    target = validateNames host,validate(JSON.parse(fs.readFileSync file))
+    panic make Error 'Saved host belongs to another configuration' unless target.id is id
+    target.expected = expected
+    choice = waitForIt ask 'What would you like to do?', ['check','update','history','rollback','monitor','watch','incidents','backup','backup-verify','restore','stage','releases','promote','discard','quit']
+    if choice in ['releases','promote','discard']
+      return require('./versions').manage choice,host,target,io,check
+    if choice is 'stage'
+      candidate = waitForIt require('./versions').prepare target,io
+    return require('./rescue').recover choice,host,target,io,identify,guide if choice in ['backup','backup-verify','restore']
+    if choice in ['monitor','watch','incidents']
+      return require('./incidents').observe choice,host,target,io,check
+    return releases choice,host,target,io if choice in ['history','rollback']
+    return check host,target,io if choice is 'check'
+    return yes unless choice is 'update' or candidate
+  otherwise
+    if io.menu
+      choices = ['Connect Ubuntu or add a site','Review only','Quit']
+      if fs.existsSync folder
+        # Offer each login once even when the machine already runs many
+        # sites. A stale key for an unrelated profile must not block setup.
+        seen = make Set()
+        forEvery filename in fs.readdirSync(folder).sort() when /^[a-z0-9][a-z0-9.-]+\.json$/.test filename
+          attempt
+            saved = validate JSON.parse fs.readFileSync join(folder,filename)
+          onFail
+            continue
+          loginId = JSON.stringify [saved.user,saved.ip,saved.key]
+          continue if seen.has loginId
+          seen.add loginId
+          choices.push 'Use server for ' + filename.slice(0,-5)
+      choice = waitForIt ask 'Where should we start?', choices
+      if choice.startsWith 'Use server for '
+        record = join folder,choice.slice(15) + '.json'
+        {user,ip,key} = validate JSON.parse fs.readFileSync record
+      otherwise
+        return yes unless choice is 'Connect Ubuntu or add a site'
+    unless key
+      login = waitForIt ask 'Server IP or user@IP · default user ubuntu',nothing,yes
+      [user,ip] = if login.includes('@') then login.split('@') otherwise ['ubuntu',login]
+      path = waitForIt ask 'Local SSH key path · stays on this computer',nothing,yes
+      key = path.replace /^~\//, home + '/'
+    target = validate {user,ip,key,id,secure,names,expected,kind:config.preset,health:config.health,marker:ubuntu.markerFor(host)}
+    contents = environment root,hosting unless config.preset
+  kind = target.kind
+  if simple and not kind and (config.output or config.build)
+    panic make Error 'This saved static site uses the older listener. Use a new hostname to enable a build directory.'
+  if recovery
+    say 'Restore to an unused site only · rebuild from the verified copy'
+    contents = Buffer.from recovery.production.toString().replace(/^POSTGRES_URI=.*\n/gm,'')
+    envelope = Buffer.from recovery.runtime.toString().split('\n').filter((line) -> config.secrets.includes(line.split('=')[0])).map((line) -> line + '\n').join('') if nodeApp
+  otherwise
+    envelope = readSecrets root,config.secrets if nodeApp
+  say "Review commit #{head.slice(0,12)}  →  #{host}"
+  say 'Server details hidden · saved on this computer'
+  marker = target.marker
+  if candidate
+    return yes unless (waitForIt ask 'Type the exact domain to stage without switching traffic') is host
+    build = ubuntu.release config,head,id,marker,kind,no,candidate.version
+    run target,'stage release',build + '\n' + ubuntu.stage(target,candidate.version,candidate.notes),envelope
+    return require('./versions').manage 'releases',host,target,io,check
+  say 'Fresh Ubuntu or an Earvin-managed VM · separate service accounts for this site' unless existing
+  if secure
+    reveal = no
+    if io.menu
+      choice = waitForIt ask 'DNS setup · keep addresses hidden in recordings', ['Keep IP hidden','Show A record value here','Cancel']
+      return yes if choice is 'Cancel'
+      reveal = choice is 'Show A record value here'
+    return no unless waitForIt inspect target,say,no,reveal,io.read
+    email = waitForIt ask 'ACME email if you agree to the Let’s Encrypt terms, or Enter to cancel',nothing,yes
+    return yes unless email
+    panic make Error 'Use a valid ACME email' unless /^[a-zA-Z0-9][a-zA-Z0-9.+_-]*@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/.test email
+  return yes unless (waitForIt ask 'Type the exact domain to deploy, or Enter to cancel') is host
+  publicRepo = hosting.access is 'public'
+  unless existing
+    say 'Check the SSH fingerprint against the provider console before accepting it.'
+    say 'Preparing shared Node, npm, PM2 and Ubuntu packages…'
+    run target,'Ubuntu installation',ubuntu.provision(id,local,publicRepo,marker,names,Boolean(recovery)),pack()
+  if hosting.ufw
+    say 'Checking UFW · a fresh SSH login will verify access'
+    state = run target,'UFW setup',ubuntu.firewall(secure)
+    unless state in ['existing','armed']
+      panic make Error 'Unexpected UFW response. Check the server console before retrying.'
+    run target,'UFW verification',ubuntu.confirmFirewall(secure,state is 'armed')
+    say 'UFW active · fresh SSH login verified'
+  unless existing or publicRepo or recovery
+    deployKey = run target,'read deploy key',ubuntu.publicKey(marker)
+    panic make Error 'Unexpected GitHub public key' unless /^ssh-ed25519 [A-Za-z0-9+\/=]+ earvin$/.test deployKey
+    say "Add this read-only deploy key at https://github.com/#{hosting.repository}/settings/keys/new"
+    say deployKey
+    return yes unless (waitForIt ask 'Leave write access off. Type ready after adding the key') is 'ready'
+  if simple and not kind
+    run target,'install static listener',"cd #{ubuntu.layout(marker).base} && test \"$(cat owner)\" = #{id} && cat > server.pending && mv server.pending server.js",fs.readFileSync(join(__dirname,'site.js'))
+  otherwise unless existing or (config.preset and not config.managed)
+    say 'Preparing the database and application credentials…'
+    run target,'database and private environment',ubuntu.bindings(local,not recovery and hosting.environment is 'generated',marker,Boolean(recovery)),contents
+  if recovery
+    snapshot = require './snapshot'
+    run target,'recover Git tree',snapshot.importTree(target,config,head),recovery.pack
+    if recovery.uploads
+      run target,'recover uploads',snapshot.importUploads(target),{file:recovery.uploads}
+    if recovery.store in ['postgres','sqlite']
+      run target,'recover database',snapshot.importData(target,recovery.store),{file:recovery.data}
+  if kind is 'static'
+    say 'Preparing public assets · NGINX will serve the files directly'
+  otherwise
+    say if recovery then 'Starting private PM2 slot from backup' otherwise 'Fetching GitHub commit · starting private PM2 slot'
+    say 'Testing readiness before switching NGINX…'
+  steps = ubuntu.release(config,head,id,marker,kind,Boolean(recovery)) + '\n' + ubuntu.publish(host,secure,email,marker,names,kind,config.health)
+  run target,'fetch, build, health checks and activation',steps,envelope
+  if recovery
+    return no unless waitForIt check host,target,io
+    fs.mkdirSync folder,recursive:yes,mode:448
+    stage = fs.mkdtempSync join(folder,'.recovered-')
+    pending = join stage,'profile'
+    fs.writeFileSync pending,JSON.stringify(target),mode:384,flag:'wx'
+    if fs.existsSync file
+      fs.linkSync file,join(stage,'prior')
+    fs.renameSync pending,file
+    say 'Replacement verified · local SSH profile updated'
+    unless publicRepo
+      deployKey = run target,'read deploy key',ubuntu.publicKey(marker)
+      panic make Error 'Unexpected GitHub public key' unless /^ssh-ed25519 [A-Za-z0-9+\/=]+ earvin$/.test deployKey
+      say "Before your next update add this read-only key at https://github.com/#{hosting.repository}/settings/keys/new"
+      say deployKey
+    return yes
+  unless existing
+    fs.mkdirSync folder,recursive:yes,mode:448
+    fs.writeFileSync file,JSON.stringify(target),mode:384,flag:'wx'
+  check host,target,io
+
+# No interactive prompts for check or preview. A closed prompt cancels.
+terminal = (command,args) ->
+  if process.stdin.isTTY and process.stdout.isTTY
+    {ask,say} = require('./screen').display process.stdin,process.stdout
+    ok = waitForIt guide command,args,{ask,say,run:ssh,home:homedir(),pack:toolchain,menu:yes}
+    process.exitCode = Number not ok
+    return
+  lines = createInterface input:process.stdin,terminal:no
+  stream = lines[Symbol.asyncIterator]()
+  ask = (question) ->
+    process.stdout.write question + '\n> '
+    answer = waitForIt stream.next()
+    panic make Error 'Input closed. No further steps were run.' if answer.done
+    answer.value.trim()
+  attempt
+    ok = waitForIt guide command,args,{ask,say:console.log,run:ssh,home:homedir(),pack:toolchain}
+    process.exitCode = 1 unless ok
+  regardless
+    lines.close()
+
+share {identify, terminal, guide, ssh, toolchain}

@@ -1,0 +1,37 @@
+# Earvin reads these Wardell build, probe and rollout settings as data. The example host is for planning. Supply PostgreSQL and signing secrets separately.
+cafe =
+  name: 'goat-cafe'
+  runtime: 'node@24'
+  build:
+    install: 'npm ci'
+    compile: 'npm run build'
+    test: 'npm test'
+    package: 'wardell-kofu'
+  service:
+    start: 'npm start'
+    port: 'auto'
+    live: '/_wardell/live'
+    ready: '/_wardell/ready'
+    smoke: 'npm run smoke'
+  routes:
+    pages: ['/', '/orders', '/orders/new']
+    guarded: ['/api/items', '/api/orders/history']
+    endpoints: ['/api/items/:id', '/api/users', '/api/users/login', '/api/users/check-token', '/api/orders/cart', '/api/orders/cart/checkout', '/api/orders/cart/qty', '/api/orders/cart/items/:id']
+  production:
+    server: 'cafe-01'
+    origin: 'https://goat.codedysseus.example'
+    branch: 'main'
+    approval: 'manual'
+    environment:
+      NODE_ENV: 'production'
+      WARDELL_KOFU: 'yes'
+    secrets: ['POSTGRES_URI', 'SECRET', 'KOFU_SESSION_KEY']
+  rollout:
+    strategy: 'blue-green'
+    consecutivePasses: 3
+    deadlineSeconds: 45
+    drainSeconds: 30
+    keepReleases: 5
+    schema: 'cafe-v1'
+
+share cafe

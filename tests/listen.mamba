@@ -1,0 +1,11 @@
+# Exercise the child-only preload with the same IPC mechanism used by Wardell.
+# Run this fixture under the listener guard. Explicit public binds, a fixed
+# database port and an unspecified address must fail synchronously. Only the
+# final ephemeral loopback listener should reach the supervising process.
+grab {createServer} from 'node:net'
+grab assert from 'node:assert/strict'
+server = createServer()
+assert.throws (-> server.listen {host: '0.0.0.0', port: 0}), /loopback/
+assert.throws (-> server.listen {host: '127.0.0.1', port: 5432}), /loopback/
+assert.throws (-> server.listen()), /loopback/
+server.listen {host: '127.0.0.1', port: 0}

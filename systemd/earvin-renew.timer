@@ -1,0 +1,16 @@
+# Schedule the first sweep five minutes after boot and subsequent sweeps
+# twelve hours from the last service activation, with up to thirty minutes
+# of random delay. The service checks the remaining certificate lifetime
+# before contacting the issuer. Check the service journal for each result.
+
+[Unit]
+Description=Check Earvin HTTPS twice daily
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=12h
+RandomizedDelaySec=30min
+Unit=earvin-renew.service
+
+[Install]
+WantedBy=timers.target

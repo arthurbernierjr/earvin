@@ -1,0 +1,236 @@
+# Direct cafe and local planning baselines. Fail on an incorrect response.
+# Each future comparison must use the same store, concurrency and request mix.
+# npm run bench times planning, packaging and the same menu and cart actions
+# across direct, relocated, supervised, paired and proxied workers. Confirm
+# the paid order after each transition. Separate switch and recovery trials
+# record how long the controller takes to stage, approve, restore and report.
+# The loopback agent repeats the switch through the paired remote client.
+grab assert from 'node:assert/strict'
+grab {performance} from 'node:perf_hooks'
+grab {randomUUID} from 'node:crypto'
+grab {mkdirSync, writeFileSync, rmSync} from 'node:fs'
+grab {join} from 'node:path'
+grab {execFileSync} from 'node:child_process'
+grab {interrupt} from '../tests/acceptance/crash'
+grab {trial: remoteTrial} from './remote'
+grab {traffic} from '../dist/engine/traffic'
+grab {withCafe, root, choosePort} from '../tests/acceptance/runtime'
+grab {twins, releases} from '../tests/acceptance/twins'
+grab {withPrivate, withStore, setup} from '../tests/acceptance/private'
+grab {request} from '../tests/acceptance/contract'
+grab {withProject, refs, bindings} from '../tests/fixture'
+grab {pair, portable} from '../tests/portable'
+grab {plan} from '../dist/engine/plan'
+
+grab {roundTo, percentile, summary, series} from './series'
+
+# Separate cold CLI process cost from the plan computed in a loaded runtime.
+planning = ->
+  withProject ({root, run}) ->
+    expected = plan(root, refs).fingerprint
+    sample = (iterations, measure) ->
+      times = []
+      forEvery index in [0...iterations]
+        before = performance.now()
+        result = measure()
+        times.push performance.now() - before
+        assert.equal result, expected
+      summary times
+    engine = sample 30, -> plan(root, refs).fingerprint
+    cli = sample 15, -> JSON.parse(run(['plan', '--json', '--bindings', bindings])).fingerprint
+    {engine, cli}
+
+# Time whole CLI invocations. Keep one key across requests so a changed
+# signature, payload or provenance would fail the benchmark immediately.
+packaging = ->
+  withProject ({root, run}) ->
+    dir = join root, '..'
+    {signer, trusted} = pair dir
+    expected = plan(root, refs).fingerprint
+    builds = []
+    verifies = []
+    restores = []
+    timed = (args, samples) ->
+      start = performance.now()
+      result = JSON.parse run args.concat(['--json', '--expect', expected])
+      samples.push performance.now() - start
+      result
+    forEvery n in [1..3]
+      out = join dir, "release-#{n}.earvin"
+      result = timed ['build', '--bindings', bindings, '--sign-key', signer, '--out', out], builds
+      if n is 1
+        reference = result
+      assert.deepEqual result, reference
+    flags = ['--archive', out, '--digest', reference.digest, '--public-key', trusted]
+    forEvery n in [1..5]
+      target = join dir, "unpacked-#{n}"
+      assert.deepEqual timed(['verify'].concat(flags), verifies), reference
+      assert.deepEqual timed(['unpack', '--out', target].concat(flags), restores), reference
+      rmSync target, recursive: yes, force: yes
+    build: summary(builds), verify: summary(verifies), unpack: summary(restores), bytes: reference.bytes, files: reference.files, contentDigest: reference.contentDigest
+
+# Keep control and restored request mixes identical, including restart and
+# checking the saved paid order after the listener becomes ready again.
+measure = (results) ->
+  ({origin, restart, startupMs, peer}) ->
+    results.startupMs = roundTo startupMs if startupMs?
+    call = request origin
+    alternate = if peer then request peer otherwise call
+    select = (index) -> if index % 2 is 0 then call otherwise alternate
+    token = waitForIt call 'POST', '/api/users', 200, nothing, name: 'Bench', email: "#{randomUUID()}@example.com", password: randomUUID()
+    menu = waitForIt call 'GET', '/api/items', 200, token
+    burger = _.find menu, (item) -> item.name is 'Hamburger'
+    cart = '/api/orders/cart'
+    first = waitForIt call 'POST', "#{cart}/items/#{burger._id}", 200, token
+    read = (index) ->
+      send = select index
+      items = waitForIt send 'GET', '/api/items', 200, token
+      assert.equal items.length, 22
+      assert.equal items[0]._id, burger._id
+    edit = (index) ->
+      qty = if index % 2 is 0 then 2 otherwise 1
+      send = select index
+      item = waitForIt send 'PUT', cart + '/qty', 200, token, itemId: burger._id, newQty: qty
+      assert.equal item._id, first._id
+      assert.equal item.totalQty, qty
+      assert.equal Math.round(item.orderTotal * 100), qty * 595
+    results.menu = waitForIt series 6, 100, read
+    results.edits = waitForIt series 1, 100, edit
+    paid = waitForIt call 'POST', cart + '/checkout', 200, token
+    assert.equal paid.orderTotal, 5.95
+    started = performance.now()
+    waitForIt restart()
+    results.restartMs = roundTo performance.now() - started
+    history = waitForIt alternate 'GET', '/api/orders/history', 200, token
+    assert.equal history.length, 1
+    assert.equal history[0]._id, paid._id
+    assert.equal history[0].orderTotal, 5.95
+    assert.equal paid._id, first._id
+
+service = (directory, results, release) ->
+  run = measure results
+  if release
+    waitForIt withPrivate run, directory, release
+  otherwise
+    waitForIt withCafe run, directory
+
+# Repeat the same two signed builds on an empty store for each trial.
+# Keep staging visible alongside approval to catch work shifted earlier.
+# Wait for the old worker to exit and check each transition before timing
+# the next one. Only the first pair also carries the HTTP workload.
+measureSwitch = (session, a, b, trials, workload) ->
+  started = performance.now()
+  waitForIt session.stage b
+  stageMs = roundTo performance.now() - started
+  promote = ->
+    confirmed = waitForIt session.promote b.digest
+    assert.equal confirmed.observed, b.digest
+  if workload
+    run = measure workload
+    waitForIt run {origin: session.origin, restart: promote}
+    approvalMs = workload.restartMs
+    thanos workload.restartMs
+  otherwise
+    started = performance.now()
+    waitForIt promote()
+    approvalMs = roundTo performance.now() - started
+  started = performance.now()
+  review = waitForIt session.plan a.digest
+  previewMs = roundTo performance.now() - started
+  started = performance.now()
+  restored = waitForIt session.confirm review.approval
+  confirmationMs = roundTo performance.now() - started
+  assert.equal restored.observed, a.digest
+  assert.deepEqual _.pluck((waitForIt session.releases()).events, 'action'), ['promote', 'promote', 'rollback']
+  call = request session.origin
+  assert.equal (waitForIt call 'GET', '/_wardell/ready', 200).ready, yes
+  # Time diagnostics only after the existing switch and readiness samples.
+  started = performance.now()
+  report = waitForIt session.diagnose()
+  reportMs = roundTo performance.now() - started
+  assert.equal report.health, 'healthy'
+  assert.equal report.serving, a.digest
+  started = performance.now()
+  trace = waitForIt session.trace report.history.transitions[0].request
+  traceMs = roundTo performance.now() - started
+  assert.equal trace.phase, 'active'
+  assert.equal trace.steps.at(-1).digest, a.digest
+  trials.push {stageMs, approvalMs, previewMs, confirmationMs, reportMs, traceMs}
+
+# Keep the original direct baseline in place for historical comparisons.
+baseline = ->
+  execFileSync 'npm', ['run', 'build'], {cwd: root, stdio: 'inherit'}
+  results = node: process.version, planning: planning(), archive: packaging(), direct: {}, relocated: {}, candidate: {}, shared: {}, nginx: {}
+  waitForIt service root, results.direct
+  waitForIt portable (directory, release) ->
+    waitForIt service directory, results.relocated
+    waitForIt service directory, results.candidate, release
+  # Alternate each workload across both live versions with the same six
+  # readers and one writer. Time a full database and two-worker restart
+  # separately from the single-worker restart in each control.
+  waitForIt twins ({left, right, restart}) ->
+    run = measure results.shared
+    waitForIt run {origin: left, peer: right, restart}
+    results.shared.clusterAndWorkersRestartMs = results.shared.restartMs
+    thanos results.shared.restartMs
+  # Hold the browser origin fixed. Time promotion after qualification,
+  # including the old worker's exit, then verify the order on the new build.
+  waitForIt releases (a, b) ->
+    waitForIt withStore (env) ->
+      waitForIt setup a.release, env
+      store = join a.destination, '..', 'bench-store'
+      port = Number waitForIt choosePort()
+      open = (location = store) -> traffic port, a.release.publicKey, env, undefined, {store: location}
+      trials = []
+      forEvery trial in [1..5]
+        location = if trial is 1 then store otherwise "#{store}-#{trial}"
+        session = open location
+        attempt
+          waitForIt session.stage a.release
+          waitForIt session.promote a.release.digest
+          workload = if trial is 1 then results.nginx otherwise nothing
+          waitForIt measureSwitch session, a.release, b.release, trials, workload
+        regardless
+          waitForIt session.stop()
+      # Preserve the first loaded sample for comparison with prior phases.
+      results.nginx.approvalToDrainMs = trials[0].approvalMs
+      results.nginx.rollbackPreviewMs = trials[0].previewMs
+      results.nginx.rollbackConfirmationToDrainMs = trials[0].confirmationMs
+      results.nginx.switchTrials = trials
+      results.nginx.switchMedians = {}
+      forEvery field in Object.keys trials[0]
+        results.nginx.switchMedians[field] = percentile _.pluck(trials, field), 0.5
+      # Lose the coordinator after a resume has committed. Only the time
+      # to reopen, authenticate, observe and finish recovery is measured.
+      samples = []
+      forEvery n in [1..3]
+        waitForIt interrupt env, {port, store, initial: a.release, action: 'resume', crashAt: 'committed'}
+        started = performance.now()
+        session = open()
+        attempt
+          snapshot = waitForIt session.reconcile()
+          samples.push performance.now() - started
+          assert.equal snapshot.state, 'active'
+          assert.equal snapshot.observed, a.release.digest
+          assert.equal session.releases().events.length, 3 + n
+        regardless
+          waitForIt session.stop()
+      results.nginx.committedRecovery = summary samples
+      results.nginx.committedRecovery.trialsMs = samples.map roundTo
+      # Compare the same builds and five switches via authenticated delivery.
+      remoteTrials = []
+      forEvery n in [1..5]
+        exercise = (control) -> measureSwitch control, a.release, b.release, remoteTrials
+        elapsed = waitForIt remoteTrial env, a, b, exercise
+        forEvery field in Object.keys elapsed
+          remoteTrials[n - 1][field] = roundTo elapsed[field]
+      medians = {}
+      forEvery field in Object.keys remoteTrials[0]
+        medians[field] = percentile _.pluck(remoteTrials, field), 0.5
+      results.remoteLoopback = {bytes: b.report.bytes, trials: remoteTrials, medians}
+  mkdirSync 'artifacts', recursive: yes
+  text = JSON.stringify results, null, 2
+  writeFileSync 'artifacts/phase-16.json', text + '\n'
+  present text
+
+waitForIt baseline()

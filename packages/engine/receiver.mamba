@@ -1,0 +1,84 @@
+# cli/server.mamba binds the returned HTTP server to a group-restricted
+# socket after traffic reconciliation. The HTTPS agent handles enrollment.
+# dispatch turns an authenticated operation path into a traffic session call.
+# Stage, approve and confirm first check free memory, both filesystems and
+# the configured listener. Stage passes uploaded bytes and the two release
+# identities onward for verification. The client never chooses a local file.
+#
+# The application account owns its NGINX prefix, PostgreSQL bindings and
+# release store. Only a private Unix socket connects it to the TLS agent.
+grab fs from 'node:fs'
+grab {tmpdir, freemem} from 'node:os'
+grab http from 'node:http'
+grab {createServer} from 'node:net'
+grab {once} from 'node:events'
+grab {traffic} from './traffic'
+grab {respond, readBody} from './remote'
+
+# Reserve headroom for two expanded 128 MiB releases plus their archives,
+# SQLite journal, assets and scratch files. Inspect both filesystems.
+capacity = (path, memory = freemem()) ->
+  {bavail, bsize} = fs.statfsSync path
+  unless bavail * bsize >= 768 * 1048576 and memory >= 512 * 1048576
+    panic make Error 'Insufficient space for two slots'
+
+# Check exactly the configured cafe listener. Never edit a global NGINX
+# configuration or terminate a process already bound to this port.
+preflight = (session, port, store) ->
+  # One memory observation per request. Both filesystems need a fresh check.
+  free = freemem()
+  capacity store, free
+  capacity tmpdir(), free
+  status = waitForIt session.status()
+  if status.state is 'idle'
+    trial = createServer()
+    trial.listen port, '127.0.0.1'
+    waitForIt once trial, 'listening'
+    trial.close()
+  otherwise unless status.state is 'active'
+    panic make Error 'Inspect the current generation'
+  status
+
+# A fixed route grammar prevents clients choosing paths, bindings, shell
+# commands, arbitrary ports or database initialization. Approval is separate.
+dispatch = (session, port, store, route, bytes) ->
+  return session.diagnose() if route is '/report'
+  return session.trace route.slice(7) if route.startsWith '/trace/'
+  return session.status() if route is '/status'
+  return session.releases() if route is '/releases'
+  return session.reconcile() if route is '/reconcile'
+  return session.discard() if route is '/discard'
+  return session.plan() if route is '/resume'
+  return session.plan route.slice(10) if /^\/rollback\/[a-f0-9]{64}$/.test route
+  return preflight session, port, store if route is '/preflight'
+  if /^\/confirm\/[a-f0-9-]{36}$/.test route
+    waitForIt preflight session, port, store
+    return session.confirm route.slice(9)
+  approval = route.match /^\/approve\/([0-9a-f]{64})\/([a-zA-Z0-9_-]{1,80})$/
+  if approval
+    waitForIt preflight session, port, store
+    return session.promote approval[1], approval[2]
+  stage = route.match /^\/stage\/([0-9a-f]{64})\/([0-9a-f]{64})\/([a-zA-Z0-9_-]{1,80})$/
+  unless stage and bytes.length
+    panic make Error 'Invalid remote operation'
+  waitForIt preflight session, port, store
+  session.stage {fingerprint: stage[1], digest: stage[2], requestId: stage[3]}, bytes
+
+# The supervisor has no enrollment credentials. A separate account can
+# restart the front door without closing any cafe connection.
+receiver = (port, store, key, env, options) ->
+  session = traffic port, key, env, undefined, Object.assign({}, options, {store})
+  waitForIt session.reconcile()
+  server = http.createServer (req, res) ->
+    attempt
+      unless Number(req.headers['content-length']) <= 67108864
+        panic make Error 'Invalid transfer size'
+      bytes = waitForIt readBody req
+      result = waitForIt dispatch session, port, store, req.url, bytes
+      respond res, 200, result
+    onFail issue
+      reason = if issue.message is 'Insufficient space for two slots' then issue.message otherwise 'Operation refused. Check status, approval, signed artifact and listener'
+      respond res, 409, error: reason
+  {server, stop: session.stop}
+
+share {receiver, capacity, dispatch, preflight}

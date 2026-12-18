@@ -1,0 +1,120 @@
+# Transfer signed bytes and the verification key through the real CLI.
+# Remove the disposable checkout and its default signer before verification.
+# deliver commits optional app changes before planning, builds twice and
+# compares both receiver reports with the builder's report. A caller can
+# supply a shared signing identity for a sequence of releases and owns its
+# lifetime. The portable wrapper keeps one delivery until async work settles.
+# Revision names select the rollout faults and visible markers used below.
+grab fs from 'node:fs'
+grab {join, resolve} from 'node:path'
+grab {tmpdir} from 'node:os'
+grab {generateKeyPairSync} from 'node:crypto'
+grab {execFileSync} from 'node:child_process'
+grab assert from 'node:assert/strict'
+grab {withProject, bindings} from './fixture'
+
+# Ephemeral keys belong to a single test run and never enter the source tree.
+pair = (dir) ->
+  keys = generateKeyPairSync 'ed25519'
+  signer = join dir, 'builder.pem'
+  trusted = join dir, 'public.pem'
+  fs.writeFileSync signer, keys.privateKey.export({format: 'pem', type: 'pkcs8'}), mode: 384
+  fs.writeFileSync trusted, keys.publicKey.export({format: 'pem', type: 'spki'})
+  {signer, trusted, keys}
+
+# Compare provenance, digests and inventory across the CLI transfer boundary.
+deliver = (folder, cli = resolve(__dirname, '../dist/cli/earvin.js'), revision, identity, site, application = 'goat-cafe') ->
+  destination = join folder, 'release'
+  moved = join folder, 'received.earvin'
+  publicPath = join folder, 'receiver.pem'
+  invoke = (cwd, args) ->
+    JSON.parse execFileSync(cli, args.concat(['--json']), {cwd, encoding: 'utf8'})
+  buildFixture = ({root, commit}) ->
+    if application is 'todos'
+      view = join root, 'app/pages/TodoPage.mamba'
+      fs.writeFileSync view, fs.readFileSync(view,'utf8').replace("h1 'My tasks'", "h1 {'data-build': '#{revision}'}, 'My tasks'")
+      # Both workers implement the same handler. Only B permits visitors
+      # to reach it, so a 404 on rollback proves the inner proxy acted.
+      server = join root, 'app.mamba'
+      fs.writeFileSync server, fs.readFileSync(server,'utf8').replace('  app.seed', "  app.get '/api/board', -> {name: 'Tasks'}\n  app.seed")
+      if revision is 'tasks-b'
+        config = join root, 'earvin.mamba'
+        fs.writeFileSync config, fs.readFileSync(config,'utf8').replace('endpoints: [', "endpoints: ['/api/board', ")
+      commit()
+    otherwise if revision
+      # Put the revision in both compiled Kofu bundles and the authenticated
+      # menu response. Keep public fixture sources free of release numbers.
+      auth = join root, 'app/kofu/Auth.mamba'
+      menu = join root, 'controllers/menu.mamba'
+      fs.writeFileSync auth, fs.readFileSync(auth, 'utf8').replace("h1 'Good food.", "h1 {'data-build': '#{revision}'}, 'Good food.")
+      fs.writeFileSync menu, fs.readFileSync(menu, 'utf8').replace 'index = (ctx) ->', "index = (ctx) ->\n  ctx.response.setHeader 'X-Cafe-Build', '#{revision}'"
+      # Give CSS its own marker so the old and new bytes cannot coincide.
+      fs.appendFileSync join(root, 'app/style.css'), "\n:root { --cafe-build: #{revision} }\n"
+      if revision is 'r043'
+        # Keep the actual cafe running but fail readiness on the private
+        # supervisor. The ordinary build and domain tests run unmodified.
+        policy = join root, 'earvin.mamba'
+        fs.writeFileSync policy, fs.readFileSync(policy, 'utf8').replace 'deadlineSeconds: 45', 'deadlineSeconds: 3'
+        entry = join root, 'app.mamba'
+        fault = """
+          if process.env.EARVIN_DRAIN_MS
+            forward = app.handler.handle.bind app.handler
+            app.handler.handle = (req, res, next) ->
+              return res.writeHead(503).end('{}') if req.url is '/_wardell/ready'
+              forward req, res, next
+          app
+        """.replaceAll '\n', '\n  '
+        fs.writeFileSync entry, fs.readFileSync(entry, 'utf8').replace '  app\n\nshare', "  #{fault}\n\nshare"
+      if revision is 'r042'
+        # Instrument only the scratch checkout. Signal when the slow request
+        # is in Wardell, then let the normal guarded checkout commit once.
+        path = join root, 'controllers/orders.mamba'
+        source = fs.readFileSync path, 'utf8'
+        source = source.replace 'cart = (ctx) ->', """
+          grab {setTimeout: sleep} from 'node:timers/promises'
+          holding = no
+          cart = (ctx) ->
+            ctx.response.setHeader 'X-Holding', String(holding)
+        """
+        source = source.replace 'checkout = (ctx) ->', """
+          checkout = (ctx) ->
+            if ctx.headers['x-hold-for-test'] is 'yes'
+              holding = yes
+              waitForIt sleep 6800
+              holding = no
+        """
+        fs.writeFileSync path, source
+      if site
+        recipe = join root, 'earvin.mamba'
+        fs.writeFileSync recipe, fs.readFileSync(recipe, 'utf8').replace('https://goat.codedysseus.example', site)
+      commit()
+    {signer, trusted} = identity orElse pair join(root, '..')
+    out = join root, '../original.earvin'
+    common = ['--bindings', bindings]
+    {fingerprint} = invoke root, ['plan'].concat(common)
+    result = invoke root, ['build', '--expect', fingerprint, '--sign-key', signer, '--out', out].concat(common)
+    assert.equal result.provenance.plan, fingerprint
+    assert.equal result.provenance.builds, 2
+    fs.copyFileSync out, moved
+    fs.copyFileSync trusted, publicPath
+    result
+  report = withProject buildFixture, 'sha1', application
+  flags = ['--archive', moved, '--expect', report.provenance.plan, '--digest', report.digest, '--public-key', publicPath]
+  assert.deepEqual invoke(folder, ['verify'].concat(flags)), report
+  assert.deepEqual invoke(folder, ['unpack', '--out', destination].concat(flags)), report
+  forEvery name in ['.git', 'tests', 'main.mamba', 'client.mamba', 'earvin.mamba', '.env']
+    assert.equal fs.existsSync(join(destination, name)), no
+  release = archive: moved, publicKey: publicPath, fingerprint: report.provenance.plan, digest: report.digest
+  {destination, report, release}
+
+# Keep the unpacked tree alive for the complete asynchronous browser session.
+portable = (work) ->
+  folder = fs.mkdtempSync join(tmpdir(), 'earvin-receiver-')
+  attempt
+    {destination, report, release} = deliver folder
+    present "PASS signed transfer · #{report.files} files · #{report.bytes} bytes · #{report.digest}"
+    waitForIt work destination, release
+  regardless
+    fs.rmSync folder, recursive: yes, force: yes
+
+share {deliver, pair, portable}

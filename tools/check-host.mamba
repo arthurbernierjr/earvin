@@ -1,0 +1,31 @@
+# Run with the kit's Node on the destination machine before installing
+# services. Pass the build report to compare the entire archive target,
+# including the Node patch version and ABI. Without it only local checks run.
+# Collect missing NGINX features, OpenSSL and space warnings for the working
+# and temporary volumes in one JSON result. Exit 1 for any failed check.
+# Archive verification and the receiver's own preflight are separate steps.
+grab fs from 'node:fs'
+grab {spawnSync} from 'node:child_process'
+grab {isDeepStrictEqual} from 'node:util'
+grab {runtime} from '../dist/engine/archive'
+grab {tmpdir} from 'node:os'
+
+target = runtime()
+errors = []
+unless target.platform is 'linux' and target.arch is 'x64' and target.libc and target.node.startsWith '24.'
+  errors.push 'Use Linux x64 with glibc and Node 24.'
+if process.argv[2]
+  {provenance} = JSON.parse fs.readFileSync process.argv[2],'utf8'
+  unless isDeepStrictEqual target,provenance.target
+    errors.push 'Build and server differ. Match the full Node version, ABI, architecture and glibc.'
+binary = process.env.EARVIN_NGINX orElse '/usr/sbin/nginx'
+nginx = spawnSync binary,['-V'],encoding:'utf8'
+unless nginx.status is 0 and nginx.stderr.includes('--with-http_sub_module') and nginx.stderr.includes('--with-http_ssl_module')
+  errors.push 'Install NGINX with the HTTP substitution and SSL modules.'
+unless spawnSync('openssl',['version']).status is 0
+  errors.push 'Install OpenSSL.'
+forEvery path in [process.cwd(),tmpdir()]
+  {bavail,bsize} = fs.statfsSync path
+  errors.push 'Free space on the working or temporary volume is under 768 MiB.' if bavail * bsize < 768 * 1048576
+present JSON.stringify {target,ok:errors.length is 0,errors},nothing,2
+process.exitCode = 1 if errors.length

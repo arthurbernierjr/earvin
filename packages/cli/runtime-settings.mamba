@@ -1,0 +1,51 @@
+# The operator declares environment names in earvin.mamba and supplies
+# values separately. Parse literal strings only. Never run a secrets file
+# as a module. Collapse parser errors so a malformed secret cannot leak
+# through diagnostics, logging or a source excerpt.
+grab {parseEnv} from 'node:util'
+grab {spawnSync} from 'node:child_process'
+grab {readInput} from '../engine/source'
+grab {binding} from '../engine/manifest'
+
+# Earvin owns networking and the process launch environment. Configuration
+# may describe application data, never loader or package-manager controls.
+validateKeys = (keys) ->
+  if keys.length > 128 or make Set(keys).size isnt keys.length
+    panic make Error 'Declare at most 128 unique secret names'
+  forEvery key in keys
+    unless /^[A-Z][A-Z0-9_]{0,95}$/.test(key) and not /^(?:NODE_|NPM_|PM2_|LD_|DYLD_|GIT_|BASH_|EARVIN_|SSH_|SSL_|LC_|PYTHON|RUBY|PERL|GCONV_|MALLOC_|XDG_|OPENSSL_|CURL_|LIBPATH|TZDIR|GLIBC_|BUNDLE_|TMP|RUST|CARGO|GEM_|COREPACK_|YARN_|PNPM_|ZDOTDIR|CDPATH|HISTFILE|SHELLOPTS|BASHOPTS|BASH_FUNC|MAILPATH|ENV$|PATH$|PORT$|HOST$|HOSTNAME$|HOME$|SHELL$|IFS$|USER$|PWD$|LANG$|LOGNAME$|TZ$)/.test key
+      panic make Error 'Use uppercase application secret names. Launch and runtime controls are reserved.'
+  keys
+
+# Check both Git's ignore decision and the tracked index. Even a forced
+# add must stop deployment. Only read a regular local file after this check.
+readSecrets = (root,keys) ->
+  return Buffer.alloc(0) unless keys.length
+  file = 'secrets.mamba'
+  options = {cwd:root,stdio:'ignore',env:{PATH:process.env.PATH,GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:'/dev/null'}}
+  ignored = spawnSync 'git',['-c','core.fsmonitor=false','check-ignore','-q','--',file],options
+  unless ignored.status is 0
+    panic make Error 'Add /secrets.mamba to .gitignore and keep secrets.mamba untracked'
+  bytes = readInput root,file
+  attempt
+    [name,object] = binding bytes.toString()
+    unless name is 'secrets' and object.className is 'ObjectInitialiser'
+      panic make Error 'Expected a secrets object'
+    pending = make Set keys
+    env = ''
+    forEvery member in object.members
+      key = member.key.data
+      value = member.expression.data
+      unless member.className is 'ObjectInitialiserMember' and member.key.className in ['Identifier','String'] and pending.delete(key) and member.expression.className is 'String' and value and not /[\r\n\x00]/.test value
+        panic make Error 'Expected an application setting'
+      quote = if value.includes("'") then '"' otherwise "'"
+      line = key + '=' + quote + value + quote + '\n'
+      unless not value.includes(quote) and parseEnv(line)[key] is value
+        panic make Error 'Unrepresentable environment value'
+      env += line
+    panic make Error 'Missing key' if pending.size
+    Buffer.from env
+  onFail
+    panic make Error 'Invalid secrets.mamba. Share a literal secrets object matching the declared names, with one nonempty single-line string per key. Use only one kind of quote inside each value.'
+
+share {validateKeys,readSecrets}

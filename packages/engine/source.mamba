@@ -1,0 +1,147 @@
+# revision compares three views of the project. Every tree entry needs a
+# matching stage-zero index record, matching working bytes and the same
+# executable bit. It also checks that files already inspected by the planner
+# stayed byte-identical and that Git still reports the opening branch and HEAD.
+# The optional snapshot captures the checked bytes for both build attempts.
+# Git blob IDs include a length prefix. The exported digest helper instead
+# hashes the caller's bytes directly for plans, lockfiles and release files.
+#
+# Identify exactly what could be built from the selected project at HEAD.
+# Avoid git status, clean filters, hooks and index refreshes during inspection.
+grab fs from 'node:fs'
+grab {join} from 'node:path'
+grab {execFileSync} from 'node:child_process'
+grab {createHash} from 'node:crypto'
+
+# Byte digests are also used to bind the release plan to its exact inputs.
+digest = (bytes) -> createHash('sha256').update(bytes).digest 'hex'
+
+# Never follow a path component out of the checkout, including a directory link.
+regular = (root, name) ->
+  current = root
+  forEvery part in name.split '/'
+    current = join current, part
+    info = fs.lstatSync current, throwIfNoEntry: no
+    if not info or info.isSymbolicLink()
+      panic make Error 'Expected an existing project file without links'
+  unless info.isFile()
+    panic make Error 'Only regular project files are supported'
+  info
+
+# Capture required files once. A plan must compare the same bytes it validated.
+readInput = (root, name) ->
+  attempt
+    info = regular root, name
+  onFail issue
+    panic make Error "Missing or unsafe #{name}"
+  limit = if name is 'earvin.mamba' then 65536 otherwise 8388608
+  if info.size > limit
+    panic make Error "#{name} exceeds the supported file size"
+  fs.readFileSync join(root, name)
+
+# Restrict Git to local read operations and discard any inherited GIT_DIR.
+git = (cwd, args) ->
+  env =
+    PATH: process.env.PATH
+    GIT_CONFIG_NOSYSTEM: '1'
+    GIT_CONFIG_GLOBAL: '/dev/null'
+    GIT_OPTIONAL_LOCKS: '0'
+    GIT_NO_REPLACE_OBJECTS: '1'
+    GIT_NO_LAZY_FETCH: '1'
+    GIT_TERMINAL_PROMPT: '0'
+    GIT_ALLOW_PROTOCOL: ''
+  flags = ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null']
+  attempt
+    execFileSync 'git', flags.concat(args), {cwd, env, encoding: 'utf8', timeout: 6000, stdio: ['ignore', 'pipe', 'pipe']}
+  onFail issue
+    panic make Error 'Use a local Git checkout with a committed HEAD'
+
+# HEAD identifies an immutable tree. Keep one successful listing, scoped to
+# the checkout, project prefix, ref and Git reader. Never retain working bytes,
+# stage information or the result of checking whether the checkout is clean.
+lastTree = nothing
+
+# Parse only the immutable tree once per revision. The stage string is
+# the exact index entry we demand from a new ls-files on every invocation.
+treeEntries = (records) ->
+  result = []
+  forEvery record in records when record
+    [description, name] = record.split '\t'
+    [mode, kind, hash] = description.split ' '
+    unless kind is 'blob' and mode in ['100644', '100755'] and name and not /[\x00-\x1f]/.test(name) and record.split('\t').length is 2
+      panic make Error 'Unsupported Git entry. Check links, file names and submodules'
+    if /(^|\/)(\.env[^/]*|secrets\.mamba|node_modules|\.wardell|\.earvin|\.npmrc|[^/]*\.(pem|key|sqlite))($|\/)/i.test name
+      panic make Error 'Remove private or generated files from the tracked tree'
+    result.push {mode, hash, name, stage: "#{mode} #{hash} 0\t#{name}"}
+  result
+
+# On an ordinary checkout the opening identity is two short local files.
+# Only accept a literal branch and a full lowercase Git object ID. Keep
+# unusual layouts, nested branch names and custom readers on Git's path.
+# Git must independently confirm the prefix, ref and commit after hashing.
+opening = (root, branch, reader) ->
+  return nothing unless reader is git and /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,120}$/.test branch
+  attempt
+    ref = "refs/heads/#{branch}"
+    head = "ref: #{ref}\n"
+    return nothing unless regular(root,'.git/HEAD').size is head.length and fs.readFileSync(join(root,'.git/HEAD'),'utf8') is head
+    name = '.git/' + ref
+    return nothing unless regular(root,name).size in [41,65]
+    value = fs.readFileSync join(root,name), 'utf8'
+    return nothing unless /^(?:[a-f0-9]{40}|[a-f0-9]{64})\n$/.test value
+    "\n#{value}#{ref}\n"
+  onFail
+    nothing
+
+# Compare raw bytes with the commit, even for files marked assume-unchanged.
+# A staged change also invalidates a plan when the working bytes look clean.
+revision = (root, inputs, branch, readGit = git, snapshot) ->
+  # Resolve the checkout prefix, commit and full ref together. Keep the
+  # leading blank line for a project rooted at the top of the repository.
+  identify = -> readGit root, ['rev-parse', '--show-prefix', 'HEAD', '--symbolic-full-name', 'HEAD']
+  before = opening(root, branch, readGit) orElse identify()
+  parts = before.slice(0, -1).split '\n'
+  ref = parts.pop()
+  head = parts.pop()
+  folder = parts.join '\n'
+  unless ref is "refs/heads/#{branch}"
+    panic make Error 'Current branch does not match production.branch. Use a local Git checkout with a committed HEAD'
+
+  # A tagged NUL-delimited listing distinguishes untracked paths even when
+  # their names resemble an index entry. Only a stage-zero record with the
+  # exact committed mode, blob and path can satisfy a tree entry.
+  entries = readGit(root, ['ls-files', '-tz', '--stage', '--others', '--exclude-standard', '--', '.']).split '\0'
+  index = make Set()
+  forEvery item in entries when item
+    if item.startsWith '? '
+      panic make Error 'Commit or ignore untracked project files before planning'
+    index.add item.slice 2
+  if lastTree and lastTree.root is root and lastTree.before is before and lastTree.reader is readGit
+    records = lastTree.records
+  otherwise
+    records = treeEntries readGit(root, ['ls-tree', '-rz', head, '--', '.']).split '\0'
+  paths = make Set()
+  algorithm = if head.length is 40 then 'sha1' otherwise 'sha256'
+  forEvery {name, mode, hash, stage} in records
+    unless index.delete stage
+      panic make Error 'Commit staged project changes before planning'
+    info = regular root, name
+    if info.size > 33554432
+      panic make Error 'Project file exceeds 32 MiB'
+    data = fs.readFileSync join(root, name)
+    actual = createHash(algorithm).update("blob #{data.length}\0").update(data).digest 'hex'
+    executable = (info.mode & 64) isnt 0
+    if actual isnt hash or executable isnt (mode is '100755') or (inputs[name]? and not data.equals inputs[name])
+      panic make Error 'Working files differ from the committed source'
+    snapshot.set name, data if snapshot
+    paths.add name
+  if index.size
+    panic make Error 'Commit staged project changes before planning'
+  forEvery name in Object.keys inputs
+    panic make Error "Commit #{name} before planning" unless paths.has name
+  if identify() isnt before
+    panic make Error 'HEAD changed during planning. Run plan again'
+  lastTree = {root, before, reader: readGit, records}
+  {head, folder, files: paths.size}
+
+share {digest, readInput, revision, regular}

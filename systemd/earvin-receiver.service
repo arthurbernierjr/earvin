@@ -1,0 +1,35 @@
+# The application account runs the traffic coordinator, private NGINX master
+# and trusted release workers. Set the signed application and origin, loopback
+# port, trusted public key path, versions path and runtime bindings in cafe.env.
+# The private catalog persists under /var/lib/earvin-cafe. Only the command
+# socket lives in the shared runtime directory. KillMode=mixed gives the main
+# process the first termination signal so it can drain workers before timeout.
+
+[Unit]
+Description=Earvin private cafe release receiver
+After=network.target
+
+[Service]
+User=earvin-app
+Group=earvin-link
+RuntimeDirectory=earvin-link
+RuntimeDirectoryMode=0750
+StateDirectory=earvin-cafe
+StateDirectoryMode=0700
+Environment=EARVIN_STORE=/var/lib/earvin-cafe EARVIN_SOCKET=/run/earvin-link/cafe.sock
+EnvironmentFile=/etc/earvin/cafe.env
+ExecStart=/usr/local/bin/node /opt/earvin/dist/cli/earvin.js receiver
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=15min
+KillMode=mixed
+UMask=0007
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

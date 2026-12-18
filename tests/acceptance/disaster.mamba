@@ -1,0 +1,125 @@
+# rehearse records a completed Todo or a paid cafe order and an open cart.
+# Verify each encrypted snapshot offline, including its signed layout, then
+# close the source cluster and remove the original archive and unpacked tree.
+# Optional source and target callbacks let tests inject faults on either
+# side of that loss. Each timed restore gets its own fresh database.
+#
+# Reusing a database name must fail without publishing another archive.
+# Restart PostgreSQL and serve the last recovery on the original port.
+# Reuse the old sessions to check viewer isolation and stale Todo revisions
+# or to pay for the recovered cart. A Todo added after capture must be absent.
+grab fs from 'node:fs'
+grab assert from 'node:assert/strict'
+grab {randomBytes} from 'node:crypto'
+grab {join} from 'node:path'
+grab {tmpdir} from 'node:os'
+grab {deliver} from '../portable'
+grab {viewer} from './tasks'
+grab {journey,request} from './contract'
+grab {setup,withStore} from './private'
+grab {startCandidate} from '../../dist/engine/candidate'
+grab {operate} from '../../dist/engine/backup'
+
+# Store a signed viewer session, row version and a second, unrelated viewer.
+populate = (state, application) ->
+  if application is 'todos'
+    state.one = waitForIt viewer state.origin,'https://todos.earvin.test'
+    state.two = waitForIt viewer state.origin,'https://todos.earvin.test'
+    task = waitForIt state.one 'addTodo', title:'Restore the board'
+    state.done = waitForIt state.one 'setDone', {id:task.id,revision:task.revision,done:yes}
+  otherwise
+    state.customer = waitForIt journey state.origin,'wardell'
+
+# A healthy process can still serve the wrong data. Verify pre-loss session
+# continuity and exercise a write after restarting the replacement cluster.
+inspect = (state, application) ->
+  if application is 'todos'
+    {one,two,done} = state
+    assert.deepEqual (waitForIt one 'listTodos'),[done]
+    assert.deepEqual (waitForIt two 'listTodos'),[]
+    changed = waitForIt one 'renameTodo', {id:done.id,revision:done.revision,title:'Recovered'}
+    assert.equal changed.title,'Recovered'
+    waitForIt one 'renameTodo', {id:done.id,revision:done.revision,title:'Stale'},409
+  otherwise
+    {token,paid,fresh} = state.customer
+    call = request state.origin
+    history = waitForIt call 'GET','/api/orders/history',200,token
+    assert.deepEqual history,[paid]
+    cart = waitForIt call 'GET','/api/orders/cart',200,token
+    assert.equal cart._id,fresh._id
+    assert.equal cart.orderTotal,2.85
+    receipt = waitForIt call 'POST','/api/orders/cart/checkout',200,token
+    assert.equal receipt._id,cart._id
+    assert.equal (waitForIt call 'GET','/api/orders/history',200,token).length,2
+
+# Repeated trials use distinct files and fresh target databases. Time only
+# capture, offline verification and verified restore, excluding fixture setup.
+rehearse = (application, rounds = 1, challenge) ->
+  folder = fs.mkdtempSync join(tmpdir(),'earvin-dr-')
+  attempt
+    {destination,release} = if application is 'todos' then deliver(folder,missing,'tasks-a',missing,missing,'todos') otherwise deliver folder
+    key = join folder,'private.earvin-key'
+    fs.writeFileSync key,randomBytes(32),mode:384
+    pins = {'--key-file':key,'--public-key':release.publicKey,'--digest':release.digest,'--expect':release.fingerprint}
+    state = {}
+    trials = []
+    waitForIt withStore (env) ->
+      state.keys = {SECRET:env.SECRET,KOFU_SESSION_KEY:env.KOFU_SESSION_KEY}
+      waitForIt setup release,env
+      app = waitForIt startCandidate release,env
+      attempt
+        state.origin = app.status().origin
+        waitForIt populate state,application
+        forEvery index in [1..rounds]
+          file = join folder,"#{index}.earvin-backup"
+          args = Object.assign {},pins,{'--archive':release.archive,'--out':file}
+          start = performance.now()
+          receipt = waitForIt operate 'backup',args,env
+          backupMs = performance.now() - start
+          assert.equal receipt.state,'backed-up'
+          assert.equal fs.statSync(file).mode & 511,384
+          verify = Object.assign {},pins,{'--backup':file,'--checksum':receipt.checksum}
+          start = performance.now()
+          check = waitForIt operate 'backup-verify',verify,{}
+          verifyMs = performance.now() - start
+          assert.equal check.layout,'matched'
+          assert.equal check.application,(if application is 'todos' then 'kofu-todos' otherwise 'goat-cafe')
+          flags = Object.assign {},verify,{'--out':join(folder,"recovered-#{index}"),'--target':"recovered_#{index}"}
+          trials.push {flags,metrics:{backupMs,verifyMs,bytes:receipt.bytes}}
+        if application is 'todos'
+          waitForIt state.one 'addTodo', title:'After the snapshot'
+        waitForIt challenge.source env,args if challenge
+      regardless
+        waitForIt app.stop()
+    fs.unlinkSync release.archive
+    fs.rmSync destination,recursive:yes,force:yes
+    waitForIt withStore (fresh,outage) ->
+      env = Object.assign {},fresh,state.keys
+      forEvery trial in trials
+        {flags,metrics} = trial
+        waitForIt challenge.target env,flags if challenge
+        start = performance.now()
+        result = waitForIt operate 'restore',flags,env
+        metrics.restoreMs = performance.now() - start
+        assert.equal result.state,'restored'
+        assert.equal result.passes,3
+        assert.equal result.target,flags['--target']
+        assert.equal result.digest,release.digest
+      collision = Object.assign {},flags,{'--out':join(folder,'duplicate')}
+      waitForIt assert.rejects operate('restore',collision,env),/createdb failed/
+      assert.equal fs.existsSync(collision['--out']),no
+      waitForIt outage -> nothing
+      release.archive = flags['--out']
+      env.POSTGRES_URI = env.POSTGRES_URI.replace '/postgres?',"/#{result.target}?"
+      app = waitForIt startCandidate release,env,port:Number(make URL(state.origin).port)
+      attempt
+        assert.equal app.status().origin,state.origin
+        waitForIt inspect state,application
+      regardless
+        waitForIt app.stop()
+    present "PASS #{application} · cluster loss, restore, PostgreSQL restart, original sessions and new writes"
+    _.pluck trials,'metrics'
+  regardless
+    fs.rmSync folder,recursive:yes,force:yes
+
+share {rehearse}

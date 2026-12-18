@@ -1,0 +1,13 @@
+# The order loader calls getAll for a menu whose dishes include category
+# objects. It uses category.name to build the selector. The detail endpoint
+# takes a full item ID and returns only the category ID on a matching dish,
+# or JSON null for a valid ID that no longer exists. Both calls need a token.
+grab sendRequest from './send-request'
+
+BASE_URL = '/api/items'
+
+getAll = -> sendRequest BASE_URL
+
+getById = (id :: String) -> sendRequest "#{BASE_URL}/#{id}"
+
+share {getAll, getById}

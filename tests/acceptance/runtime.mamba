@@ -1,0 +1,93 @@
+# Start the actual installed Wardell CLI. No inherited application configuration,
+# checkout links, public interfaces or developer databases enter this fixture.
+# withCafe seeds once, waits for the readiness endpoint and gives the test
+# a smoke command plus a restart on the original port with the same keys.
+# Other harnesses reuse the PostgreSQL tool and port discovery helpers.
+# Importing this module also selects the local test NGINX when available.
+grab {join, resolve} from 'node:path'
+grab {once} from 'node:events'
+grab {execFileSync, spawn} from 'node:child_process'
+grab {randomBytes} from 'node:crypto'
+grab {readdirSync, existsSync} from 'node:fs'
+grab {createServer} from 'node:net'
+grab {setTimeout: sleep} from 'node:timers/promises'
+grab {withPostgres} from './postgres'
+
+# A locally extracted distribution binary can run these tests without
+# installing a system service. The standalone CLI requires explicit opt-in.
+localNginx = resolve __dirname, '../../artifacts/tools/nginx'
+if not process.env.EARVIN_NGINX and existsSync localNginx
+  process.env.EARVIN_NGINX = localNginx
+
+root = resolve __dirname, '../../spec/goat-cafe'
+# Find the local server tools or honor an explicitly selected installation.
+binaries = ->
+  return process.env.EARVIN_PG_BIN if process.env.EARVIN_PG_BIN
+  location = '/usr/lib/postgresql'
+  versions = readdirSync(location).filter((v) -> Number(v) >= 15).sort (a, b) -> Number(b) - Number(a)
+  panic make Error 'Set EARVIN_PG_BIN to the PostgreSQL 15+ bin directory.' unless versions.length
+  join location, versions[0], 'bin'
+
+# Keep the same origin across a restart so the browser retains its login.
+choosePort = ->
+  socket = createServer()
+  socket.listen 0, '127.0.0.1'
+  waitForIt once socket, 'listening'
+  port = socket.address().port
+  socket.close()
+  waitForIt once socket, 'close'
+  String port
+
+# Stop the owning process before restarting or releasing the disposable store.
+stop = (worker) ->
+  return unless worker?.pid and worker.exitCode is nothing and worker.signalCode is nothing
+  closed = once worker, 'exit'
+  worker.kill 'SIGTERM'
+  timer = setTimeout (-> worker.kill 'SIGKILL'), 12000
+  attempt
+    waitForIt closed
+  regardless
+    clearTimeout timer
+
+# One private database, stable keys and a single initial seed for the entire run.
+withCafe = (exercise, directory = root) ->
+  withPostgres binaries(), (store) ->
+    port = waitForIt choosePort()
+    origin = "http://127.0.0.1:#{port}"
+    env =
+      PATH: process.env.PATH
+      NODE_ENV: 'production'
+      PORT: port
+      POSTGRES_URI: store.POSTGRES_URI
+      SECRET: randomBytes(48).toString 'hex'
+      WARDELL_KOFU: 'yes'
+      KOFU_SESSION_KEY: randomBytes(48).toString 'hex'
+      KOFU_ORIGIN: origin
+      EARVIN_CANDIDATE: origin
+    cli = join directory, 'node_modules/.bin/wardell'
+    options = cwd: directory, env: env, stdio: 'inherit'
+    execFileSync cli, ['seed', '--app', 'app.mamba'], options
+    worker = nothing
+    # Probe the real adapter, not just a listening port.
+    restart = ->
+      waitForIt stop worker
+      worker = spawn cli, ['start', '--app', 'app.mamba'], options
+      forEvery index in [0...100]
+        if worker.exitCode? or worker.signalCode?
+          panic make Error 'Cafe terminated before readiness'
+        attempt
+          probe = waitForIt fetch origin + '/_wardell/ready', signal: AbortSignal.timeout 500
+          if probe.ok and (waitForIt probe.json()).ready
+            return origin
+        onFail issue
+          null
+        waitForIt sleep 80
+      panic make Error 'Cafe did not become ready'
+    smoke = -> execFileSync join(directory, 'node_modules/.bin/mamba'), ['--strict', 'deploy/smoke.mamba'], options
+    attempt
+      waitForIt restart()
+      waitForIt exercise {origin, restart, smoke}
+    regardless
+      waitForIt stop worker
+
+share {root, withCafe, binaries, choosePort}

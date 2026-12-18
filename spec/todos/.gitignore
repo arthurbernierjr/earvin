@@ -1,0 +1,8 @@
+# Keep local settings, release state, build output and database files out of
+# the Git snapshot Earvin plans against. Commit the npm lockfile with the app.
+.env*
+.earvin/
+.wardell/
+node_modules/
+*.log
+*.sqlite*

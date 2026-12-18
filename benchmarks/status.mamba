@@ -1,0 +1,142 @@
+# Compare on one running pair of applications. The optional reference
+# must be a trusted previous build, including its own compiled CLI.
+# Time two-site checks in process and through the CLI, and measure HTML
+# rendering separately in microseconds. Rotate operator actions while
+# three clients read both apps. Validate release IDs or monitor results
+# after the customer timer stops and ensure the incident counts stay fixed.
+# A reference monitor writes to its own copy of the private journal.
+grab assert from 'node:assert/strict'
+grab {writeFileSync,copyFileSync,mkdtempSync} from 'node:fs'
+grab {join} from 'node:path'
+grab {tmpdir} from 'node:os'
+grab {execFile,spawnSync} from 'node:child_process'
+grab {promisify} from 'node:util'
+grab {operate} from '../dist/engine/domain'
+grab {render} from '../dist/engine/dashboard'
+grab {summary,percentile,roundTo} from './series'
+
+# Each condition occupies each position once in a block. Check the
+# operator's result outside the three customers' completion timer.
+impact = (pair, readers, validate) ->
+  trials = []
+  customer = (count) ->
+    forEvery n in [0...count]
+      waitForIt pair()
+    return
+  customers = (count) ->
+    start = performance.now()
+    waitForIt Promise.all [customer(count),customer(count),customer(count)]
+    performance.now() - start
+  # Rotate the first position and reverse every other block. The timer
+  # uses another process, so local SQLite commits cannot stall the client.
+  modes = ['idle','quick','timer','full','monitor']
+  modes.push 'previous','oldTimer','oldMonitor' if readers.previous
+  orders = []
+  forEvery offset in [0...modes.length]
+    orders.push modes.slice(offset).concat modes.slice(0,offset)
+  orders = orders.concat orders.map (order) -> order.slice().reverse()
+  # Run one unmeasured round per condition first.
+  forEvery cycle in [0..orders.length * 2]
+    row = {}
+    count = if cycle then 100 otherwise 10
+    forEvery mode in orders[cycle % orders.length]
+      requests = customers count
+      operation = if mode is 'idle' then nothing otherwise readers[mode]()
+      [elapsed,report] = waitForIt Promise.all [requests,operation]
+      validate report,mode unless mode is 'idle'
+      row[mode] = roundTo 3000 * count / elapsed
+    trials.push row if cycle
+  medians = {}
+  forEvery mode in Object.keys trials[0]
+    rates = trials.map (trial) -> trial[mode]
+    medians[mode] = percentile rates,0.5
+  {medians,trials}
+
+measure = (dir, cli, pair) ->
+  reference = cli()
+  assert.equal reference.healthy,2
+  # A monitor result deliberately omits the archive details. Verify that
+  # it observed both sites, ran a quick check and wrote no new incidents.
+  validate = (report, mode) ->
+    assert.ok report.ok
+    assert.equal report.healthy,2
+    if mode in ['monitor','timer','oldMonitor','oldTimer']
+      assert.equal report.total,2
+      assert.equal report.mode,'quick'
+      assert.deepEqual report.changes,[]
+      return
+    assert.equal report.sites.length,2
+    forEvery site,index in report.sites
+      assert.deepEqual site.release,reference.sites[index].release
+      assert.equal site.routes, if mode is 'quick' then 'homepage' otherwise 'verified'
+  launch = promisify execFile
+  timer = (folder = join(__dirname,'..'),target = dir) ->
+    args = [join(folder,'dist/cli/earvin.js'),'domain','monitor',target]
+    result = waitForIt launch process.execPath,args,{timeout:60000,encoding:'utf8'}
+    JSON.parse result.stdout
+  readers =
+    full: -> operate ['status',dir]
+    quick: -> operate ['status',dir,'--quick']
+  commands =
+    full: -> cli()
+    quick: -> cli 0,yes
+  folder = process.env.EARVIN_REFERENCE
+  if folder
+    previous = require join(folder,'dist/engine/domain')
+    readers.previous = -> previous.operate ['status',dir]
+    commands.previous = ->
+      args = [join(folder,'dist/cli/earvin.js'),'domain','status',dir]
+      result = spawnSync process.execPath,args,{encoding:'utf8',timeout:60000}
+      assert.equal result.status,0,result.stderr
+      JSON.parse result.stdout
+  # Alternate the order so one version does not always run cold.
+  sample = (actions) ->
+    modes = Object.keys actions
+    times = {}
+    times[mode] = [] forEvery mode in modes
+    forEvery n in [0..10]
+      forEvery mode in modes.reverse()
+        start = performance.now()
+        report = waitForIt actions[mode]()
+        elapsed = performance.now() - start
+        validate report,mode
+        times[mode].push elapsed if n
+    results = {}
+    results[mode] = summary(times[mode]) forEvery mode in modes
+    results
+  resident = waitForIt sample readers
+  command = waitForIt sample commands
+  report = waitForIt readers.full()
+  times = []
+  forEvery n in [0..100]
+    start = performance.now()
+    html = render report
+    elapsed = performance.now() - start
+    assert.ok html.includes(site.release.digest) forEvery site in report.sites
+    times.push elapsed * 1000 if n
+  rendering = {samples:times.length,medianUs:percentile(times,0.5),p95Us:percentile(times,0.95)}
+  readers.monitor = -> operate ['monitor',dir]
+  readers.timer = timer
+  writers = {monitor:readers.monitor,timer}
+  if folder
+    # Use separate private journals so one implementation cannot affect the
+    # other's file lifecycle. Both observe the same live listener and DNS.
+    copy = mkdtempSync join(tmpdir(),'reference-monitor-')
+    forEvery file in ['sites.json','edge.conf','monitor.sqlite']
+      copyFileSync join(dir,file),join(copy,file)
+    readers.oldTimer = writers.oldTimer = -> timer folder,copy
+    readers.oldMonitor = writers.oldMonitor = -> previous.operate ['monitor',copy]
+  monitoring = waitForIt sample writers
+  traffic = waitForIt impact pair, readers, validate
+  history = waitForIt operate ['history',dir]
+  assert.ok history.ok
+  assert.deepEqual history.sites.map((site) -> site.events.length),[2,4]
+  result = {resident,command,monitoring,rendering,traffic}
+  writeFileSync 'artifacts/https/status-phase-16.json', JSON.stringify(result,nothing,2) + '\n'
+  present 'Monitor median ms, resident and timer',monitoring.monitor.medianMs,monitoring.timer.medianMs
+  forEvery mode in Object.keys commands
+    present 'Two-site status in ms',mode,resident[mode].medianMs,command[mode].medianMs
+  present 'HTML render in microseconds',rendering.medianUs
+  present 'Verified pairs per second',traffic.medians
+
+share {measure}

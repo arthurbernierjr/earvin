@@ -1,0 +1,31 @@
+# The items, orders and users clients share this JSON transport. Add a body
+# and content type only for calls with a payload. Read the token at request
+# time so a login or logout changes the very next call. Successful responses
+# must contain JSON, including the token returned by login. An unsuccessful
+# HTTP status becomes a generic error for the caller to handle.
+#
+# Keep the namespace import. users-service imports users-api, which imports
+# this module. Looking up getToken at call time avoids reading it before
+# that circular dependency has finished initializing.
+grab * as usersService from './users-service'
+
+sendRequest = (url :: String, method :: String = 'GET', payload = nothing) ->
+  # Fetch takes an optional options object as the 2nd argument
+  # used to include a data payload, set headers, etc.
+  options = {method}
+  if payload
+    options.headers = {'Content-Type': 'application/json'}
+    options.body = JSON.stringify payload
+  token = usersService.getToken()
+  if token
+    # Ensure headers object exists
+    options.headers = options.headers orElse {}
+    # Add token to an Authorization header
+    # Prefacing with 'Bearer' is recommended in the HTTP specification
+    options.headers.Authorization = "Bearer #{token}"
+  res = waitForIt fetch url, options
+  # res.ok will be false if the status code set to 4xx in the controller action
+  return res.json() if res.ok
+  panic make Error 'Bad Request'
+
+share sendRequest

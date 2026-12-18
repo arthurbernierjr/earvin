@@ -1,0 +1,216 @@
+# Stream both new and legacy encrypted points. Work below a temporary
+# owner-only directory until authentication, Git and database checks pass.
+grab fs from 'node:fs'
+grab {join,resolve} from 'node:path'
+grab {tmpdir} from 'node:os'
+grab {randomBytes} from 'node:crypto'
+grab {spawnSync} from 'node:child_process'
+grab {revision,readInput} from '../engine/source'
+grab {loadKey,publish} from '../engine/vault'
+grab {readManifest} from '../engine/manifest'
+grab {recognize} from './recipes'
+grab {capture} from './snapshot'
+grab * as streams from './streams'
+grab * as external from './external'
+
+# Supply large objects through a descriptor and keep child output private.
+tool = (cwd,name,args,input) ->
+  env = {PATH:process.env.PATH,GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:'/dev/null'}
+  fd = if input then fs.openSync(input,'r') otherwise 'ignore'
+  attempt
+    result = spawnSync name,args,{cwd,env,timeout:3600000,stdio:[fd,'ignore','ignore']}
+    unless result.status is 0
+      panic make Error "Cannot verify the copy with #{name}. Check the archive and disk space."
+  regardless
+    fs.closeSync fd if input
+  return
+
+# Inspect the archive before extracting it in a new private directory.
+# GNU tar escapes embedded newlines. Reject links, devices, special files,
+# absolute names and parent paths. Never apply stored ownership or modes.
+files = (dir,path) ->
+  dest = join dir,'uploads'
+  list = spawnSync 'tar',['-tvf',path,'--numeric-owner','--quoting-style=escape'],{encoding:'utf8',maxBuffer:67108864}
+  unless list.status is 0 and list.stdout.trim().split('\n').every((line) -> /^[-d][rwx-]{9}\s+\d+\/\d+\s+\d+\s+\S+\s+\S+\s+\.\/(?!.*(?:^|\/)\.\.(?:\/|$))/.test(line) and not line.includes('/../') and not line.endsWith('/..'))
+    panic make Error 'Only regular uploaded files and directories are supported'
+  fs.mkdirSync dest,mode:448
+  external.execute 'tar',['--no-same-owner','--no-same-permissions','-xf',path,'-C',dest],{PATH:process.env.PATH}
+  return
+
+# Keep plaintext exports in their own tree, apart from staging and Git.
+database = (dir,store,data) ->
+  size = fs.statSync(data).size
+  if store is 'sqlite'
+    {DatabaseSync} = require 'node:sqlite'
+    db = make DatabaseSync data,{readOnly:yes}
+    attempt
+      unless size and db.prepare('PRAGMA integrity_check').get().integrity_check is 'ok'
+        panic make Error 'SQLite integrity check failed'
+    regardless
+      db.close()
+    fs.linkSync data,join(dir,'app.sqlite')
+  otherwise if store in ['postgres','external-postgres']
+    panic make Error 'Invalid PostgreSQL archive' unless size
+    external.execute 'pg_restore',['--file=/dev/null',data],{PATH:process.env.PATH}
+    fs.linkSync data,join(dir,'data.pgdump')
+  otherwise if store is 'mongodb'
+    external.execute 'gzip',['-t',data],{PATH:process.env.PATH}
+    fs.linkSync data,join(dir,'data.mongo.gz')
+  otherwise if store isnt 'none' or size
+    panic make Error 'Unexpected database in snapshot'
+  return
+
+# Reattach HEAD to the original branch after reading the manifest.
+# The pack is piped to Git, even when it exceeds the Node Buffer limit.
+unpack = (scratch,dir,host,point,identify) ->
+  fields = streams.split scratch,point.wire,point.marker
+  {commit,tree,settings,live,store,body,end,uploads} = fields
+  marker = point.marker or JSON.parse(fields.header)
+  unless marker.host is host and end is 'END' and /^[a-f0-9]{40}$/.test commit
+    panic make Error 'Wrong site or incomplete recovery point'
+  root = join dir,'project'
+  fs.mkdirSync root,mode:448
+  git = (args,input) -> tool root,'git',['-c','core.hooksPath=/dev/null'].concat(args),input
+  git ['init','--template=','-qb','earvin-restore']
+  git ['index-pack','--stdin'],tree
+  publish join(root,'.git/shallow'),Buffer.from(commit + '\n')
+  git ['update-ref','HEAD',commit]
+  git ['fsck','--strict']
+  git ['read-tree','--reset','-u','HEAD']
+  unless fs.existsSync join(root,'earvin.mamba')
+    panic make Error 'Guided backups require earvin.mamba in the deployed commit. An external pinned manifest cannot be recovered.'
+  source = readInput root,'earvin.mamba'
+  inputs = {'earvin.mamba':source}
+  config = readManifest source.toString(),yes
+  if config.destination
+    config = recognize root,inputs,config.destination
+  unless config.preset in ['static','node'] and make URL(config.production.origin).hostname is host and identify(config,host) is marker.id and (config.database or 'none') is store
+    panic make Error 'Recipe, database or site identity mismatch. Check the deployed recipe.'
+  branch = config.production.branch
+  git ['branch','-m',branch]
+  revision root,inputs,branch
+  production = Buffer.from settings,'base64'
+  runtime = Buffer.from live,'base64'
+  if config.managed and not production.length or config.kofu and not /^KOFU_SESSION_KEY=.+$/m.test(runtime.toString())
+    panic make Error 'Missing managed settings'
+  if config.uploads
+    files dir,uploads
+  managed = store not in ['external-postgres','mongodb']
+  payload = if managed then body otherwise fields.external
+  database dir,store,payload
+  publish join(dir,'production.env'),production
+  publish join(dir,'runtime.env'),runtime
+  {root,commit,pack:{file:tree},production,runtime,data:payload,store,managed,uploads:config.uploads and uploads,created:point.created or marker.created}
+
+# The SSH subprocess writes directly to an owner-only descriptor. The
+# test transport can return the same protocol as text for small fixtures.
+collect = (scratch,target,io,key,host) ->
+  wire = join scratch,'incoming'
+  fd = fs.openSync wire,'wx',384
+  attempt
+    text = io.run target,'backup capture',capture(target),nothing,fd
+    fs.writeFileSync fd,text if text
+  regardless
+    fs.closeSync fd
+  stage = fs.mkdtempSync join(scratch,'scan-')
+  fields = streams.split stage,wire,yes
+  if fields.store in ['external-postgres','mongodb']
+    external.dump scratch,wire,fields
+  fs.rmSync stage,{recursive:yes,force:yes}
+  sealed = waitForIt streams.seal scratch,key,wire,host,target.id
+  fs.unlinkSync wire
+  sealed
+
+# Create an owner-only directory, even on a workstation with a permissive
+# umask. Refuse shared or symlinked stores instead of altering permissions.
+privateFolder = (path) ->
+  fs.mkdirSync path,{recursive:yes,mode:448}
+  info = fs.lstatSync path
+  unless info.isDirectory() and info.uid is process.getuid() and (info.mode & 63) is 0
+    panic make Error 'Use a private backup directory with permissions 700'
+  path
+
+# The timestamp orders the menu. The full digest pins the exact ciphertext
+# selected. A replacement computer only needs the files and the original key.
+recover = (command,host,target,io,identify,guide) ->
+  {say,ask,home} = io
+  base = process.env.EARVIN_BACKUP_DIR or join(home,'.local/share/earvin/backups')
+  folder = privateFolder join(resolve(base),host)
+  keys = privateFolder join(home,'.config/earvin/keys')
+  keyPath = join keys,host + '.key'
+  names = fs.readdirSync(folder).filter((name) -> /^\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d[.]\d{3}Z-[a-f0-9]{64}[.]earvin$/.test name).sort().reverse()
+  say host + ' · encrypted recovery points'
+  if command is 'backup'
+    unless target.marker and target.kind in ['static','node']
+      panic make Error 'Use a managed Node or static recipe for guided backups'
+    unless names.length or fs.existsSync(keyPath)
+      publish keyPath,randomBytes(32)
+    key = loadKey keyPath
+    say 'Reading the live commit, settings and managed data over SSH…'
+  otherwise
+    panic make Error 'No recovery points here. Check EARVIN_BACKUP_DIR and the domain.' unless names.length
+    key = loadKey keyPath
+    name = names[0]
+    if names.length > 1
+      labels = names.map (item) -> item.slice(0,24) + ' · ' + item.slice(25,37)
+      offset = 0
+      loop
+        page = labels.slice offset,offset + 6
+        page.push 'Older' if offset + 6 < labels.length
+        page.push 'Newer' if offset
+        answer = waitForIt ask 'Choose a backup · UTC · newest first',page
+        return yes unless answer in page
+        if answer is 'Older'
+          offset += 6
+        otherwise if answer is 'Newer'
+          offset -= 6
+        otherwise
+          name = names[labels.indexOf(answer)]
+          break
+    file = join folder,name
+  scratch = fs.mkdtempSync join(tmpdir(),'earvin-verify-')
+  attempt
+    if command is 'backup'
+      file = waitForIt collect scratch,target,io,key,host
+      name = make Date().toISOString().replaceAll(':','-') + '-' + (waitForIt streams.checksum(file)) + '.earvin'
+    point = waitForIt streams.openPoint scratch,file,key,name.slice(25,89)
+    dir = join scratch,'export'
+    fs.mkdirSync dir,mode:448
+    recovered = unpack scratch,dir,host,point,identify
+    say 'Uploads · verified' if recovered.uploads
+    say recovered.commit.slice(0,12) + ' · database ' + recovered.store + ' · verified'
+    say recovered.created + ' · SHA256 ' + name.slice(25,37)
+    if command is 'backup'
+      streams.save folder,file,name
+      say 'Saved · ' + join(folder,name)
+      say 'Keep a separate offline copy of ~/.config/earvin/keys/' + host + '.key'
+      say 'Copy the encrypted file off this computer. Losing the key means losing the backup.'
+    if command isnt 'restore'
+      return yes
+    say 'Recovery includes private credentials. Only use a trusted backup.'
+    choices = ['Cancel','Local folder','Fresh Ubuntu']
+    choices.push 'External database' unless recovered.managed
+    mode = waitForIt ask 'Restore to a new location',choices
+    if mode is 'External database' and not recovered.managed
+      return waitForIt external.restore scratch,recovered,io,host
+    if mode is 'Fresh Ubuntu'
+      unless recovered.managed
+        {key:field,uri,next} = external.destination recovered
+        say 'Verify the imported data and database name first. For MongoDB include the generated suffix.'
+        return yes unless (waitForIt ask "Type the restored database name to connect Ubuntu to #{next.name}") is next.name
+        recovered.runtime = Buffer.from recovered.runtime.toString().split('\n').map((line) -> if line.startsWith(field + '=') then field + "='" + uri + "'" otherwise line).join('\n')
+      say 'Use a new VM or a free site on an Earvin VM. Point DNS there first for HTTPS.'
+      return waitForIt guide recovered.root,[],Object.assign({},io,{recovery:recovered,menu:no})
+    return yes unless mode is 'Local folder'
+    path = waitForIt ask 'Absolute path for a NEW private folder · contains plaintext secrets',nothing,yes
+    return yes unless path
+    panic make Error 'Choose a new absolute path' unless path.startsWith('/') and not fs.existsSync(path)
+    return yes unless (waitForIt ask 'Type the exact domain to export plaintext files') is host
+    fs.mkdirSync path,mode:448
+    fs.cpSync dir,path,{recursive:yes,force:no,errorOnExist:yes}
+    say 'Recovered project/ and private files. Keep the parent folder out of Git.'
+    yes
+  regardless
+    fs.rmSync scratch,{recursive:yes,force:yes}
+
+share {recover}

@@ -1,0 +1,10 @@
+# Kofu's browser entry attaches events to the board rendered by main.mamba.
+# Both entries import the same routes so a direct visit to a filtered URL
+# starts with the same rows and selection in the browser. The CSS import
+# produces the client.css asset that app.mamba serves alongside client.js.
+
+grab {hydrate} from '@codecomeup/kofu/core'
+grab {routes} from './app/routes'
+grab './app/style.css'
+
+hydrate {routes}

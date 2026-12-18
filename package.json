@@ -1,0 +1,72 @@
+{
+  "name": "@codecomeup/earvin",
+  "version": "0.1.0-beta.1",
+  "description": "Deploy Node services and static sites to Ubuntu, or prepare signed Wardell and Kofu releases.",
+  "engines": {
+    "node": "24.x"
+  },
+  "main": "dist/engine/plan.js",
+  "bin": {
+    "earvin": "dist/cli/earvin.js"
+  },
+  "files": [
+    "dist/",
+    "systemd/",
+    "packages/",
+    "!**/secrets.mamba",
+    "docs/*.md",
+    "tools/check-host.mamba",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "mamba --strict --cjs -c packages/engine/*.mamba -o dist/engine && mamba --strict --cjs -c packages/cli/*.mamba -o dist/cli && mamba --strict tools/cli.mamba",
+    "earvin": "node dist/cli/earvin.js",
+    "kit": "npm run build && mamba --strict tools/kit.mamba",
+    "docs": "mamba --strict tools/site.mamba",
+    "check:host": "npm run build && mamba --strict tools/check-host.mamba",
+    "acceptance:server": "npm run build && mamba --strict tests/acceptance/server.mamba",
+    "bench:remote-approval": "npm run build && mamba --strict benchmarks/remote-approval.mamba",
+    "bench:approval": "npm run build && mamba --strict benchmarks/approval.mamba",
+    "test": "npm run build && mamba --strict tests/suite.mamba",
+    "acceptance:portable": "npm run build && MAMBA_TYPECHECK=error node --require mambascript/register tests/acceptance/portable.mamba",
+    "acceptance:https": "npm run build && mamba --strict tests/https.mamba",
+    "acceptance": "npm run build && mamba --strict tests/acceptance/cafe.mamba && mamba --strict tests/acceptance/shared.mamba && mamba --strict tests/acceptance/switch.mamba",
+    "setup:todos": "npm --prefix spec/todos ci --ignore-scripts",
+    "acceptance:shared": "EARVIN_SHARED=yes npm run acceptance:https",
+    "bench:recovery": "npm run build && mamba --strict benchmarks/disaster.mamba",
+    "acceptance:recovery": "npm run build && mamba --strict tests/backup.mamba",
+    "acceptance:all": "npm run acceptance:recovery && npm run acceptance && npm run acceptance:https && npm run acceptance:todos && npm run acceptance:shared",
+    "bench:shared": "EARVIN_BENCH_HTTPS=yes npm run acceptance:shared",
+    "acceptance:todos": "EARVIN_TODOS=yes npm run acceptance:https",
+    "bench:todos": "EARVIN_BENCH_HTTPS=yes npm run acceptance:todos",
+    "bench:https": "EARVIN_BENCH_HTTPS=yes npm run acceptance:https",
+    "bench": "npm run build && mamba --strict benchmarks/baseline.mamba",
+    "coverage": "npm run build && MAMBA_TYPECHECK=error node --require mambascript/register --experimental-test-coverage --test-coverage-lines=100 --test-coverage-branches=100 --test-coverage-functions=100 --test-coverage-include=\"dist/**/*.js\" tests/suite.mamba",
+    "example": "npm run build && mamba --strict tests/example.mamba",
+    "example:release": "npm run build && mamba --strict tests/example-release.mamba",
+    "test:install": "npm run build && mamba --strict tests/consumer.mamba",
+    "setup:cafe": "npm --prefix spec/goat-cafe ci --ignore-scripts",
+    "prepack": "npm run build && mamba --strict tools/check-pack.mamba"
+  },
+  "dependencies": {
+    "mambascript": "2.0.4"
+  },
+  "devDependencies": {
+    "marked": "18.4.1",
+    "playwright": "1.65.2"
+  },
+  "license": "MIT",
+  "author": "Arthur Bernier Jr",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/arthurbernierjr/earvin.git"
+  },
+  "homepage": "https://github.com/arthurbernierjr/earvin#readme",
+  "bugs": {
+    "url": "https://github.com/arthurbernierjr/earvin/issues"
+  },
+  "publishConfig": {
+    "access": "public",
+    "tag": "beta"
+  }
+}

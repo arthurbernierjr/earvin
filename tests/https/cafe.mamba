@@ -1,0 +1,134 @@
+# Prove the whole public surface with the real cafe and private rollback
+# operator. No browser flag disables certificate or hostname verification.
+# Publish r042 through the local edge and verify redirects, rejected hosts
+# and the first certificate. Promote r044 with three carts open, remove
+# the TXT proof and restore it to exercise renewal. Check live prices and
+# paid receipts after rollback and restart through the same HTTPS origin.
+grab assert from 'node:assert/strict'
+grab fs from 'node:fs'
+grab {spawn, execFileSync} from 'node:child_process'
+grab {join} from 'node:path'
+grab {tmpdir} from 'node:os'
+grab {once} from 'node:events'
+grab {traffic} from '../../dist/engine/traffic'
+grab {operate, serving} from '../../dist/engine/domain'
+grab {awaitChange} from '../../dist/engine/nginx'
+grab {choosePort} from '../acceptance/runtime'
+grab {withStore, setup} from '../acceptance/private'
+grab {journey} from '../acceptance/contract'
+grab {priceChange} from '../acceptance/rollback'
+grab {browsers} from '../acceptance/browser'
+
+work = tmpdir()
+dir = join work, 'edge'
+bundle = join work, 'bundle'
+origin = 'https://cafe.earvin.test'
+release = (name) ->
+  {digest, provenance} = JSON.parse fs.readFileSync join(bundle, name + '.json')
+  assert.equal provenance.candidate.origin, origin
+  {digest, fingerprint: provenance.plan, archive: join(bundle,name + '.earvin'), publicKey: join(bundle,'trusted.pem')}
+
+# Replace just the isolated TXT record to rehearse a lost ownership proof.
+dnsServer = (token) ->
+  args = ['--no-daemon','--conf-file=/dev/null','--no-hosts','--no-resolv','--bind-interfaces','--listen-address=127.0.0.1','--address=/cafe.earvin.test/127.0.0.1','--local=/earvin.test/','--txt-record=_earvin.cafe.earvin.test,' + token,'--cache-size=0']
+  server = spawn '/usr/sbin/dnsmasq', args, stdio: ['ignore','ignore','pipe']
+  waitForIt once server.stderr, 'data'
+  assert.equal server.exitCode, nothing
+  server
+
+stop = (child) ->
+  if child?.kill()
+    waitForIt once child, 'exit'
+
+waitForIt withStore (env, outage) ->
+  a = release 'r042'
+  b = release 'r044'
+  waitForIt setup a, env
+  store = join work, 'store'
+  port = Number waitForIt choosePort()
+  open = -> traffic port, a.publicKey, env, undefined, {store}
+  session = open()
+  edge = dns = nothing
+  attempt
+    waitForIt session.stage a
+    waitForIt session.promote a.digest
+    user = waitForIt journey session.origin, 'wardell'
+    record = waitForIt operate ['init',dir,origin,String(port),'127.0.0.1']
+    dns = waitForIt dnsServer record.TXT.value
+    edge = spawn process.env.EARVIN_NGINX, ['-p',dir + '/','-c','edge.conf'], stdio: 'inherit'
+    waitForIt awaitChange (-> fs.existsSync join(dir,'edge.pid')), 3000
+    redirect = waitForIt fetch 'http://cafe.earvin.test/orders/new?q=1', redirect: 'manual'
+    assert.equal redirect.status, 308
+    assert.equal redirect.headers.get('location'), origin + '/orders/new?q=1'
+    assert.equal (waitForIt fetch 'http://127.0.0.1/').status, 421
+    assert.equal (waitForIt fetch session.origin, headers: {'X-Earvin-Site':'https://other.test'}).status, 421
+    # Use the exact command that the service manager will start on a timer.
+    cli = join __dirname, '../../dist/cli/earvin.js'
+    invoke = (action) -> JSON.parse execFileSync process.execPath, [cli,'domain',action,dir]
+    assert.equal invoke('check').verified, yes
+    first = invoke 'renew'
+    assert.equal first.state, 'activated'
+    assert.equal invoke('renew').state, 'current'
+    assert.equal invoke('probe').routes, 'verified'
+    wrongHost = execFileSync 'curl', ['--cacert',process.env.SSL_CERT_FILE,'-sS','-o','/dev/null','-w','%{http_code}','-H','Host: unrelated.test',origin]
+    assert.equal wrongHost.toString(), '421'
+    # Keep the chain check enabled. The wrong SNI must fail hostname validation.
+    assert.throws (-> execFileSync 'curl', ['--cacert',process.env.SSL_CERT_FILE,'-sS','-o','/dev/null','--resolve','other.earvin.test:443:127.0.0.1','-H','Host: cafe.earvin.test','https://other.earvin.test/'], stdio: 'pipe'), (error) -> error.status is 60
+    present 'PASS HTTP-01, HTTPS, SNI, Host, deep links, signed-out routes, asset types and private files'
+    waitForIt journey origin, 'https'
+    switchNow = ->
+      waitForIt session.stage b
+      waitForIt session.promote b.digest
+      waitForIt stop dns
+      dns = waitForIt dnsServer 'earvin=wrong'
+      nearExpiry = Date.parse(first.expires) - 86400000
+      tick = -> operate ['renew',dir], process.env, undefined, nearExpiry
+      waitForIt assert.rejects tick(), /ownership TXT/
+      assert.ok waitForIt serving record, first.fingerprint
+      waitForIt stop dns
+      dns = waitForIt dnsServer record.TXT.value
+      second = waitForIt tick()
+      assert.notEqual second.fingerprint, first.fingerprint
+      assert.equal second.state, 'activated'
+      waitForIt operate ['probe',dir]
+      present 'PASS lost TXT kept the original leaf, restored TXT renewed live TLS with three open carts'
+    confirm = ->
+      versions.verify = waitForIt priceChange env, origin, user.burger._id, versions.orders
+      review = waitForIt session.plan a.digest
+      assert.equal (waitForIt session.confirm review.approval).observed, a.digest
+      assert.equal (waitForIt session.diagnose()).serving, a.digest
+      waitForIt versions.verify 'r042'
+      waitForIt operate ['probe',dir]
+    reboot = ->
+      waitForIt session.stop()
+      waitForIt stop edge
+      waitForIt outage -> nothing
+      session = open()
+      review = waitForIt session.plan()
+      waitForIt session.confirm review.approval
+      edge = spawn process.env.EARVIN_NGINX, ['-p',dir + '/','-c','edge.conf'], stdio: 'inherit'
+      waitForIt awaitChange (-> fs.existsSync join(dir,'edge.pid')), 3000
+      waitForIt versions.verify 'r042'
+      waitForIt operate ['probe',dir]
+    versions = from: a.digest, to: b.digest, orders: [], reboot: reboot
+    waitForIt browsers origin, confirm, 'https', switchNow, versions
+    sample = waitForIt session.diagnose()
+    assert.equal sample.serving, a.digest
+    assert.equal sample.history.activations[0].action, 'resume'
+    assert.equal sample.history.activations[1].action, 'rollback'
+    present 'PASS private release report matches restored HTTPS cafe'
+    # Restart both configurations equally and verify the public surface.
+    restart = (next) ->
+      waitForIt stop edge
+      fs.writeFileSync join(dir,'edge.conf'), next
+      edge = spawn process.env.EARVIN_NGINX, ['-p',dir + '/','-c','edge.conf'], stdio:'inherit'
+      waitForIt awaitChange (-> fs.existsSync join(dir,'edge.pid')), 3000
+      assert.equal invoke('probe').routes, 'verified'
+    if process.env.EARVIN_BENCH_HTTPS is 'yes'
+      waitForIt require('../../benchmarks/https').compare session.origin, origin, user.token, user.burger._id
+      if process.env.EARVIN_REFERENCE
+        waitForIt require('../../benchmarks/listener').menu origin, dir, restart, env, user
+  regardless
+    waitForIt stop edge
+    waitForIt stop dns
+    waitForIt session.stop()

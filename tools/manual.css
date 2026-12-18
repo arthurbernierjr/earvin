@@ -1,0 +1,56 @@
+/* Shared by the cover, guides and source listings that site.mamba writes
+   for offline reading. Keep the article column shrinkable so long shell
+   commands and wide tables scroll inside their own boxes. Below the desktop
+   layout the chapter index moves above the article. Images reserve their height during loading.
+   Keyboard readers can focus the skip link to jump past the header. */
+:root{color-scheme:dark;--gold:#ffd571;--paper:#f8f1e1;--rule:#3b362e;--night:#0c0c0f}
+*{box-sizing:border-box}
+body{margin:0;background:radial-gradient(800px 550px at 82% 0,#26211655,transparent),var(--night);color:#d5cfc2;font:18px/1.7 system-ui,sans-serif}
+header,footer,main{max-width:1220px;margin:auto;padding:26px clamp(20px,4vw,52px)}
+header,footer,nav{display:flex;align-items:center;justify-content:space-between;gap:22px;flex-wrap:wrap}
+header{border-bottom:1px solid var(--rule)}
+footer{border-top:1px solid var(--rule);font-size:14px}
+a{color:var(--gold);text-decoration-thickness:1px;text-underline-offset:4px}
+a:hover,a:focus-visible{color:white;text-decoration:underline}
+nav a,.brand,aside a,.chapter{text-decoration:none}
+nav a{color:var(--paper);font-size:15px}
+.brand{font:bold 21px monospace;letter-spacing:3px}.brand b{font-size:34px;vertical-align:middle}
+main{display:grid;grid-template-columns:230px minmax(0,800px);gap:clamp(30px,7vw,96px);margin-block:42px 100px}
+aside{position:sticky;top:20px;max-height:90vh;overflow:auto;align-self:start;border-left:1px solid var(--rule);padding:8px 20px;font-size:14px}
+aside a,.file{display:block;padding:6px 0;color:#c5bcae}.file{font:16px/1.55 monospace}
+article,aside{overflow-wrap:anywhere;min-width:0}
+small{color:var(--gold);font:600 13px/1.6 monospace;text-transform:uppercase;letter-spacing:.13em}
+h1,h2,h3,strong,.chapter{color:var(--paper);line-height:1.16}
+h1{font-size:clamp(40px,5.5vw,76px);letter-spacing:-.044em;margin:.45em 0}
+h1 em{font:italic 1em Georgia,serif;color:var(--gold)}
+h2{font-size:clamp(26px,3vw,38px);letter-spacing:-.023em;margin:1.8em 0 .6em;border-top:1px solid var(--rule);padding-top:.9em}
+h1+p{font-size:1.18em}li{margin:.65em 0}
+pre,.scroll{max-width:100%;overflow:auto}pre,code{font:15px/1.7 ui-monospace,monospace;color:#ffdf99}
+pre,figure{padding:clamp(16px,3vw,30px);background:#151519;border:1px solid var(--rule);border-radius:14px;margin:1.6em 0}
+pre code,pre{color:#eee8dc}table{border-collapse:collapse}th,td{padding:.7em;text-align:left;border:1px solid var(--rule)}
+.chapter{display:block;font-weight:650;font-size:24px;padding:24px 0;border-top:1px solid var(--rule)}.chapter b{float:right;color:var(--gold)}.chapter span,figcaption{display:block;font:16px/1.6 system-ui;color:#c6bcad;margin-top:10px}
+.skip{position:absolute;left:-9999px}.skip:focus{left:16px;top:4px;background:black}
+@media(max-width:960px){main{display:block;margin-top:0}aside{position:static;max-height:160px;margin-bottom:26px}nav{gap:14px}nav a{font-size:14px}}
+@media(max-width:620px){body{font-size:17px}ul,ol{padding-left:1.3em}header{gap:10px}}
+.plate,.terminal{padding:0;overflow:hidden;background:#101117;box-shadow:0 12px 36px #0002}
+.plate video,.terminal img{display:block;width:100%;height:auto}
+.plate figcaption,.terminal figcaption{margin:0;background:#17171b;border-top:1px solid var(--rule)}
+.terminal figcaption{padding:14px 20px}
+.bar{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:12px 18px;color:var(--gold);font:600 14px/1.4 system-ui}
+.terminal .bar{background:#19191e;border-bottom:1px solid var(--rule)}
+.terminal small{color:#8ae5ce;font-size:12px}
+.terminal a,.bar a{display:block;text-decoration:none}
+.terminal a:hover .bar,.terminal a:focus-visible .bar{background:#292631;color:white}
+.plate button{font:inherit;padding:10px 16px;border-radius:8px;color:#161517;background:var(--gold);border:0;cursor:pointer}
+.plate button:hover{background:#ffe8ac}
+.plate details{border-top:1px solid var(--rule);padding:10px 18px}
+summary{cursor:pointer}
+details[open] summary{margin-bottom:12px;color:var(--gold)}
+.original{margin-top:-16px;font-size:15px}
+:focus-visible{outline:2px solid #8ae5ce;outline-offset:-2px}
+@media(max-width:620px){.bar{padding:10px 12px;font-size:13px}.terminal small{font-size:11px}.plate,.terminal{margin:1.3em -6px}.plate figcaption,.terminal figcaption{font-size:15px}}
+@media print{.bar,aside,header,footer{display:none}.plate,.terminal{break-inside:avoid}main{display:block}}
+.terminal details{margin-top:10px}
+.terminal summary,.plate summary{color:#9de4d5;font-size:15px}
+.terminal details pre{margin:0;padding:12px 14px;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.55;background:#101117;border-radius:8px}
+@media(max-width:620px){article>pre{padding:12px;font-size:14px}article>pre code{font-size:14px}}

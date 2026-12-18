@@ -1,0 +1,19 @@
+# Keep a real artifact and verification record for local inspection. The test
+# key is discarded with the checkout. Never trust this example key in production.
+# deliver verifies and unpacks a fresh Goat Cafe archive under artifacts/.
+# report.json records the plan, payload and archive identities printed below.
+# Each invocation leaves a separate receiver directory for comparison.
+grab fs from 'node:fs'
+grab {join} from 'node:path'
+grab {deliver} from './portable'
+
+fs.mkdirSync 'artifacts', recursive: yes
+dir = fs.mkdtempSync 'artifacts/release-'
+{report} = deliver fs.realpathSync dir
+fs.writeFileSync join(dir, 'report.json'), JSON.stringify(report, null, 2) + '\n'
+present "Verified Goat Cafe in #{dir}/release"
+present "Archive   #{dir}/received.earvin"
+present "Public    #{dir}/receiver.pem"
+present "Plan      #{report.provenance.plan}"
+present "Content   #{report.contentDigest}"
+present "SHA-256   #{report.digest}"

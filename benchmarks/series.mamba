@@ -1,0 +1,43 @@
+# Shared timing rules for the application workloads. Each worker runs ten
+# warm-up actions and five measured rounds of the requested size. Await each
+# action, including its response checks, before that worker starts another.
+# Pool individual durations for latency percentiles and keep a separate
+# completion rate for each round across all concurrent workers.
+grab assert from 'node:assert/strict'
+grab {performance} from 'node:perf_hooks'
+
+# Nearest-rank percentiles across all measured samples. Median throughput
+# summarizes whole rounds, not the reciprocal of a single request's latency.
+roundTo = (value) -> Number value.toFixed(2)
+percentile = (times, fraction) ->
+  sorted = times.slice().sort (a, b) -> a - b
+  roundTo sorted[Math.ceil(sorted.length * fraction) - 1]
+
+summary = (times) ->
+  samples: times.length
+  medianMs: percentile times, 0.5
+  p95Ms: percentile times, 0.95
+  p99Ms: percentile times, 0.99
+
+# Each worker waits for its own request before issuing the next. Warm-up
+# uses the same response checks but contributes no samples to the summary.
+series = (workers, count, action) ->
+  samples = []
+  rates = []
+  worker = (limit, record, workerId) ->
+    forEvery index in [0...limit]
+      before = performance.now()
+      waitForIt action index, workerId
+      samples.push performance.now() - before if record
+    undefined
+  batch = (limit, record) ->
+    waitForIt Promise.all (worker(limit, record, n) forEvery n in [0...workers])
+  waitForIt batch 10, no
+  forEvery round in [0...5]
+    started = performance.now()
+    waitForIt batch count, yes
+    rates.push 1000 * workers * count / (performance.now() - started)
+  assert.equal samples.length, 5 * workers * count
+  Object.assign summary(samples), {workers, medianPerSecond: percentile(rates, 0.5), roundsPerSecond: rates.map(roundTo)}
+
+share {roundTo, percentile, summary, series}

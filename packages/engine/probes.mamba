@@ -1,0 +1,98 @@
+# candidate.mamba calls qualify for consecutive live and ready observations,
+# then inspectApplication for the rendered shell, signed assets, extra pages
+# and unauthenticated access to guarded routes. The generic probes leave
+# application-specific endpoint behavior to the release's smoke program.
+# Keep each read within its own byte budget and the caller's abort signal.
+# A final readiness check in the caller catches failures caused by smoke.
+#
+# Probe the worker's own loopback address. Never follow redirects to another
+# service or accept a healthy HTML fallback for a missing script.
+grab {setTimeout: sleep} from 'node:timers/promises'
+grab {worker} from './worker'
+
+# Bound both the time and the amount of data each response can consume.
+read = (url, signal, status, kind, limit) ->
+  deadline = AbortSignal.any [signal, AbortSignal.timeout(2500)]
+  response = waitForIt fetch url, {redirect: 'error', signal: deadline}
+  reader = response.body.getReader()
+  attempt
+    unless response.status is status and kind.test(response.headers.get 'content-type')
+      panic make Error 'Unexpected response'
+    chunks = []
+    size = 0
+    until no
+      {done, value} = waitForIt reader.read()
+      break if done
+      size += value.length
+      panic make Error 'Response too large' if size > limit
+      chunks.push value
+    Buffer.concat chunks
+  regardless
+    waitForIt reader.cancel()
+
+# Both a successful HTTP status and the literal boolean matter. An app
+# stays live during a store outage, but Wardell must report it unready.
+healthy = (origin, name, signal) ->
+  attempt
+    bytes = waitForIt read "#{origin}/_wardell/#{name}", signal, 200, /^application\/json\b/i, 4096
+    JSON.parse(bytes)[name] is yes
+  onFail issue
+    no
+
+# Each failure breaks the streak. One global deadline covers the entire
+# sequence, including the sleep between independent samples.
+qualify = (state, required, signal) ->
+  state.passes = 0
+  state.stage = 'liveness'
+  while state.passes < required
+    signal.throwIfAborted()
+    # An interrupted next poll is not evidence that a live worker died.
+    # Keep the previous observation until the new response completes.
+    live = waitForIt healthy state.origin, 'live', signal
+    signal.throwIfAborted()
+    state.live = live
+    state.stage = if live then 'readiness' otherwise 'liveness'
+    state.ready = no
+    if live
+      ready = waitForIt healthy state.origin, 'ready', signal
+      signal.throwIfAborted()
+      state.ready = ready
+    state.passes = if state.ready then state.passes + 1 otherwise 0
+    state.attempts += 1
+    if state.passes < required
+      waitForIt sleep 250, undefined, {signal}
+
+# First enforce the preset independently. A passing application smoke script
+# cannot hide a broken shell, swapped assets or unguarded private data.
+inspectApplication = (state, expected, signal, routes) ->
+  state.stage = 'Kofu page'
+  html = (waitForIt read state.origin + '/', signal, 200, /^text\/html\b/i, 1048576).toString()
+  unless /<div id="kofu">[^<]*<[^/]/.test(html) and html.includes('src="/client.js"') and html.includes('href="/client.css"')
+    panic make Error 'Incomplete Kofu shell'
+  forEvery [name, kind] in [['client.js', /^(application|text)\/javascript\b/i], ['client.css', /^text\/css\b/i]]
+    state.stage = name
+    bytes = waitForIt read "#{state.origin}/#{name}", signal, 200, kind, expected[name].length
+    panic make Error 'Served asset differs from signed bytes' unless bytes.equals expected[name]
+  forEvery path in routes.pages.slice 1
+    state.stage = "page #{path}"
+    waitForIt read state.origin + path, signal, 200, /^text\/html\b/i, 1048576
+  forEvery path in routes.guarded
+    state.stage = "authorization #{path}"
+    waitForIt read state.origin + path, signal, 401, /^application\/json\b/i, 16384
+  undefined
+
+# The signed application probe receives only the candidate URL. Reap the
+# smoke process before returning, including after timeout or cancellation.
+smoke = (root, state, signal, log) ->
+  state.stage = 'application smoke'
+  signal.throwIfAborted()
+  probe = worker root, 'smoke', {EARVIN_CANDIDATE: state.origin}, log
+  interrupt = -> probe.stop 200
+  signal.addEventListener 'abort', interrupt
+  attempt
+    code = waitForIt probe.done
+    panic make Error 'Smoke failed' unless code is 0
+  regardless
+    signal.removeEventListener 'abort', interrupt
+
+share {read, healthy, qualify, inspectApplication, smoke}

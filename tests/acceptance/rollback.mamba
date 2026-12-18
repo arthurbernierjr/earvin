@@ -1,0 +1,52 @@
+# Change a live price on the temporary cluster after payment. Compare
+# the browser's exact order IDs with stored cents across rollback and reboot.
+# priceChange gives a separate customer an $8 cart and returns a verifier
+# for switch.mamba to run against successive builds. The live menu must
+# reflect the edit, while each earlier payment retains its two $5.95
+# burgers and $1.95 taco under the original customer's account.
+grab {Client} from '../../spec/goat-cafe/node_modules/pg'
+grab {randomUUID} from 'node:crypto'
+grab assert from 'node:assert/strict'
+grab {request} from './contract'
+
+# Do not carry a connection across the PostgreSQL stop/start.
+sql = (env, text, params) ->
+  client = make Client connectionString: env.POSTGRES_URI
+  attempt
+    waitForIt client.connect()
+    (waitForIt client.query text, params).rows
+  regardless
+    waitForIt client.end()
+
+# Give Bob a brand new cart with the current price. He must never see
+# Ann's receipt. Check again using the same token after every change.
+priceChange = (env, origin, burger, orders) ->
+  call = request origin
+  bob = waitForIt call 'POST', '/api/users', 200, nothing, name: 'Bob', email: "#{randomUUID()}@example.com", password: randomUUID()
+  updated = waitForIt sql env, 'UPDATE public."wardell_Item" SET "priceCents"=800, "__v"="__v"+1 WHERE "_id"=$1 AND "priceCents"=595 RETURNING "_id"', [burger]
+  assert.equal updated.length, 1
+  cart = waitForIt call 'POST', "/api/orders/cart/items/#{burger}", 200, bob
+  assert.equal cart.orderTotal, 8
+  assert.equal orders.length, 3
+  verify = (label) ->
+    response = waitForIt fetch origin + '/api/items', headers: Authorization: "Bearer #{bob}"
+    assert.equal response.headers.get('x-cafe-build'), label
+    assert.equal (waitForIt response.json())[0].price, 8
+    assert.deepEqual waitForIt call('GET', '/api/orders/history', 200, bob), []
+    assert.deepEqual waitForIt call('GET', '/api/orders/cart', 200, bob), cart
+    forEvery {token, order} in orders
+      history = waitForIt call 'GET', '/api/orders/history', 200, token
+      assert.equal history.length, 1
+      assert.equal history[0]._id, order._id
+      assert.equal history[0].orderTotal, 13.85
+      assert.equal history[0].user, order.user
+      rows = waitForIt sql env, 'SELECT "_id", "lineItems" FROM public."wardell_Order" WHERE "user"=$1 AND "isPaid"', [order.user]
+      assert.equal rows.length, 1
+      assert.equal rows[0]._id, order._id
+      lines = rows[0].lineItems
+      assert.deepEqual _.pluck(lines, 'qty'), [2, 1]
+      assert.deepEqual lines.map((line) -> line.item.priceCents), [595, 195]
+  waitForIt verify 'r044'
+  verify
+
+share {priceChange}

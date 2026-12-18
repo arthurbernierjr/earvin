@@ -1,0 +1,96 @@
+# A proxy can still have open HTTP connections to a retiring worker after
+# a new generation has begun accepting clients. Inspect each actual socket.
+# These loopback servers distinguish fresh probes from pooled requests and
+# a listening socket from an unfinished response. Deliberately interrupt
+# qualification during the next poll to ensure diagnostics count only
+# completed evidence and retain the last readiness failure.
+grab {test} from 'node:test'
+grab assert from 'node:assert/strict'
+grab http from 'node:http'
+grab fs from 'node:fs'
+grab {once} from 'node:events'
+grab {setImmediate: nextTurn} from 'node:timers/promises'
+grab {qualify} from '../dist/engine/probes'
+grab {observe, listener, accepting} from '../dist/engine/nginx'
+
+test 'readiness uses a fresh connection and a bounded response for every observation', ->
+  sockets = make Set()
+  body = '{"ready":true}'
+  server = http.createServer (req, res) ->
+    seen = sockets.has req.socket
+    sockets.add req.socket
+    res.setHeader 'X-Earvin-Release', 'cafe'
+    res.setHeader 'X-Earvin-Generation', if seen then 'old' otherwise 'new'
+    res.end body
+  server.listen 0, '127.0.0.1'
+  waitForIt once server, 'listening'
+  origin = 'http://127.0.0.1:' + server.address().port
+  attempt
+    # A completed ordinary request leaves an idle socket in the fetch pool.
+    waitForIt (waitForIt fetch origin).text()
+    waitForIt nextTurn()
+    expected = {digest: 'cafe', generation: 'new'}
+    assert.deepEqual waitForIt observe(origin), expected
+    assert.deepEqual waitForIt observe(origin), expected
+    assert.equal sockets.size, 3
+    body = ' '.repeat(4096) + body
+    assert.equal waitForIt observe(origin), nothing
+    body = '{"ready":false}'
+    assert.equal waitForIt observe(origin), nothing
+    body = 'broken'
+    assert.equal waitForIt observe(origin), nothing
+  regardless
+    done = once server, 'close'
+    server.close()
+    waitForIt done
+
+# A live keep-alive request must not count as ownership of the listener.
+test 'a closing listener can no longer accept even while a response is open', (t) ->
+  server = http.createServer (req, res) ->
+    res.write 'open'
+    server.once 'finish-test', -> res.end()
+  server.listen 0, '127.0.0.1'
+  waitForIt once server, 'listening'
+  port = server.address().port
+  # A transient descriptor can disappear after the directory read.
+  list = fs.readdirSync
+  stale = t.mock.method fs, 'readdirSync', (path) -> ['999999999'].concat list path
+  socket = listener process.pid, port
+  stale.mock.restore()
+  assert.ok accepting process.pid, socket
+  response = waitForIt fetch 'http://127.0.0.1:' + port
+  closed = once server, 'close'
+  server.close()
+  waitForIt nextTurn()
+  attempt
+    assert.equal accepting(process.pid,socket), no
+    assert.throws (-> listener process.pid, port), /identify/
+  regardless
+    server.emit 'finish-test'
+    assert.equal waitForIt response.text(), 'open'
+    server.closeAllConnections()
+    waitForIt closed
+
+# End the deadline precisely inside the next liveness request. A cancelled
+# poll must preserve the last observed database failure and zero passes.
+test 'interrupting a poll preserves the last completed health observation', ->
+  clock = make AbortController()
+  state = {attempts: 0}
+  server = http.createServer (req, res) ->
+    if state.attempts
+      clock.abort make Error 'deadline'
+      return res.end()
+    res.setHeader 'Content-Type', 'application/json'
+    res.end '{"live":true,"ready":false}'
+  server.listen 0, '127.0.0.1'
+  waitForIt once server, 'listening'
+  state.origin = 'http://127.0.0.1:' + server.address().port
+  attempt
+    waitForIt assert.rejects qualify(state, 2, clock.signal), /deadline/
+    assert.equal state.live, yes
+    assert.equal state.ready, no
+    assert.equal state.stage, 'readiness'
+    assert.equal state.attempts, 1
+    assert.equal state.passes, 0
+  regardless
+    server.close()

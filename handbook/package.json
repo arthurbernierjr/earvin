@@ -1,0 +1,11 @@
+{
+  "private": true,
+  "dependencies": {
+    "@remotion/bundler": "4.0.438",
+    "@remotion/renderer": "4.0.438",
+    "react": "19.2.4",
+    "react-dom": "19.2.4",
+    "remotion": "4.0.438"
+  },
+  "name": "earvin-handbook-studio"
+}

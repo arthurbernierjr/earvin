@@ -1,0 +1,16 @@
+# app.mamba registers this Wardell model for persistent tasks. Todos.add
+# assigns a unique taskId for the browser and records the session owner.
+# List queries use createdAt and taskId together to order ties. The internal
+# record ID stays on the server, where a guarded delete can use it after
+# the repository has checked ownership and revision.
+grab {Model} from '@codecomeup/wardell'
+
+blueprint Task inheritsFrom Model
+  @text 'taskId'
+  @text 'owner'
+  @text 'title'
+  @boolean 'done'
+  @unique ['taskId']
+  @timestamps()
+
+share Task

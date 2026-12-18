@@ -1,0 +1,38 @@
+# Reproduce the Phase 12 trial. Previous is the retained single-site default.
+# Current names the proposed shared-host setting from the comparison.
+# Compare that difference on the same TLS key, browser bundle, application
+# process and task list. Restart and probe both configurations equally.
+# The Todo HTTPS exercise passes its live origin and edge restart callback.
+# Insert only server_names_hash_bucket_size 512 into the proposed config.
+# Interleave the two configurations and pool each side's twenty round rates
+# separately for task reads and revision-checked edits.
+grab assert from 'node:assert/strict'
+grab fs from 'node:fs'
+grab {join} from 'node:path'
+grab {workload} from './todos'
+grab {percentile} from './series'
+
+compare = (origin, dir, restart) ->
+  previous = fs.readFileSync join(dir,'edge.conf'), 'utf8'
+  current = previous.replace '  map_hash_bucket_size', '  server_names_hash_bucket_size 512;\n  map_hash_bucket_size'
+  assert.notEqual previous, current
+  run = waitForIt workload origin
+  trials = []
+  forEvery label in ['previous','current','current','previous','current','previous','previous','current']
+    config = if label is 'current' then current otherwise previous
+    waitForIt restart config
+    result = waitForIt run()
+    trials.push {label,result}
+  medians = {}
+  forEvery label in ['previous','current']
+    medians[label] = {}
+    forEvery key in ['reads','edits']
+      rates = []
+      forEvery trial in trials when trial.label is label
+        rates.push trial.result[key].roundsPerSecond...
+      assert.equal rates.length, 20
+      medians[label][key] = percentile rates, 0.5
+  fs.writeFileSync 'artifacts/https/todos-edge-phase-12.json', JSON.stringify({medians,trials},nothing,2) + '\n'
+  present 'Todo edge comparison', medians
+
+share {compare}
