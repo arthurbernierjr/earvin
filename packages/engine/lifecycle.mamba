@@ -5,8 +5,9 @@
 # performs the actual readiness checks, collects approval and journals the
 # switch, including recovery checkpoints with their own phase names.
 #
-# Local promotion advances only after the new target is observed and
-# the retiring NGINX worker has finished handling its connections.
+# traffic.mamba calls advance through checking, then records draining
+# itself. It waits for retiring workers and rechecks the listener before
+# committing the activation.
 edges =
   planned: ['building', 'cancelled']
   building: ['verified', 'rejected']
@@ -23,7 +24,8 @@ edges =
   rejected: []
   cancelled: []
 
-# Approval is for one digest. A new configuration cannot reuse it.
+# Match the original plan fingerprint here. The traffic coordinator
+# checks approval against the separate archive digest.
 advance = (release, next, fingerprint) ->
   unless Object.hasOwn(edges, release.state) and next in edges[release.state]
     panic make Error 'Invalid release transition'

@@ -22,7 +22,7 @@ walk = (dir) ->
     path = join dir,entry.name
     if entry.isDirectory()
       walk path
-    otherwise if entry.isFile() and (extname(path) in ['.md','.mamba','.service','.timer','.css'] or path in ['spec/goat-cafe/package.json','spec/goat-cafe/package-lock.json','spec/todos/package.json','spec/todos/package-lock.json','tests/acceptance/bindings.json','packages/cli/template.txt'])
+    otherwise if entry.isFile() and (extname(path) in ['.md','.mamba','.service','.timer','.css'] or path in ['spec/goat-cafe/package.json','spec/goat-cafe/package-lock.json','spec/todos/package.json','spec/todos/package-lock.json','tests/acceptance/bindings.json','packages/cli/template.txt','packages/cli/gitignore.txt'])
       pages.push path
 walk dir forEvery dir in ['docs','packages','systemd','spec','benchmarks','tests','tools']
 html = (file) -> file.replace(/[.]md$/,'') + '.html'
@@ -38,7 +38,7 @@ frame = (file,title,body,toc) ->
   <title>#{escape title} · Earvin</title><link rel="stylesheet" href="#{base}manual.css"><script defer src="#{base}playback.js"></script></head>
   <body><a class="skip" href="#read">Skip to content</a>
   <header><a class="brand" href="#{base}index.html"><b>≋</b> EARVIN</a>
-  <nav><a href="#{base}README.html#guided-ubuntu-deployment">Deploy</a><a href="#{base}docs/architecture.html">Architecture</a><a href="#{base}docs/README.html">Guides</a><a href="#{base}README.html#follow-a-release-through-the-source">Source tour</a></nav></header>
+  <nav><a href="#{base}README.html#guided-ubuntu-deployment">Deploy</a><a href="#{base}docs/architecture.html">Architecture</a><a href="#{base}docs/README.html">Guides</a><a href="#{base}README.html#trace-a-guided-deployment">Source tour</a></nav></header>
   <main id="read"><aside>#{toc}</aside><article><small>#{escape file}</small>#{body}</article></main>
   <footer><a href="#read">Back to top ↑</a>Code Come Up · Earvin 0.1.0-beta.1</footer></body></html>
   """
@@ -91,13 +91,19 @@ cover = """
   <h1>Bring an Ubuntu VM.<br><em>Let Earvin cook.</em></h1>
   <p>Choose your cloud provider. Share one VM across your projects, save setup time and keep hosting costs in your hands. The guided CLI works over SSH with no Earvin agent.</p>
   #{plate('firstsite','')}
+  <h2>Launch my app</h2>
+  <a class="chapter" href="README.html#install-the-beta">Install Earvin <b>↗</b><span>Check your workstation and try an offline preview.</span></a>
   <a class="chapter" href="README.html#your-first-site-on-ubuntu">Before your first deploy <b>↗</b><span>Choose a domain, set up SSH, create Ubuntu, point DNS and connect GitHub.</span></a>
+  <a class="chapter" href="README.html#keep-credentials-off-github">Which file goes into Git? <b>↗</b><span>Write earvin.mamba, keep secrets.mamba private and check both decisions with Git.</span></a>
   <a class="chapter" href="README.html#guided-ubuntu-deployment">Start with earvin . <b>↗</b><span>Connect Ubuntu, deploy from GitHub and check the result.</span></a>
   <a class="chapter" href="README.html#back-up-a-guided-site">Recover a guided site <b>↗</b><span>Verify an encrypted copy and rehearse a restore before a server fails.</span></a>
+  <h2>Understand and change Earvin</h2>
+  <a class="chapter" href="README.html#trace-a-guided-deployment">Follow a guided deployment <b>↗</b><span>See why a failed health check leaves the previous worker in service.</span></a>
+  <a class="chapter" href="README.html#make-a-first-contribution">Run a first test <b>↗</b><span>Try the catalog example in a temporary Git repository without a VM.</span></a>
   <a class="chapter" href="docs/linode.html">Advanced server setup <b>↗</b><span>Install the signed receiver for approval, rollback and recovery.</span></a>
   <a class="chapter" href="docs/architecture.html">Trace one release <b>↗</b><span>Follow a signed archive from your laptop to a worker.</span></a>
   <a class="chapter" href="docs/README.html">Operate and recover <b>↗</b><span>Inspect a switch, restore a database or diagnose an expired certificate.</span></a>
   <a class="chapter" href="README.html#follow-a-release-through-the-source">Read the code <b>↗</b><span>Explore the engine, CLI, examples, tests and service definitions.</span></a>
 """
-write 'index.html',frame('Operator handbook','Handbook',cover,'<small>PUBLIC BETA<br>0.1.0-beta.1</small>')
+write 'index.html',frame('Operator handbook','Handbook',cover,'<small>BETA CANDIDATE<br>0.1.0-beta.1</small>')
 present pages.length,'manual and source pages plus the handbook cover'

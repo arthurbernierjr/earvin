@@ -2,6 +2,8 @@
 # Start at main to see which commands use positional arguments and which pass
 # through options. The latter checks required flags, including the two distinct
 # approvals for writing application state, before calling an engine function.
+# For backup, backup-verify and restore, a domain selects guided recovery.
+# The flag-based forms use the signed release engine.
 # Keep the reviewed plan fingerprint (--expect) separate from the digest of
 # the signed file (--digest). Verification and recovery need both identities.
 # The outer handler translates thrown errors into a process exit code and

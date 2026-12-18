@@ -27,70 +27,54 @@ struct Completion
   revision :: Int
   done :: Boolean
 
-# Structs aid the editor. Requests still need runtime checks.
-# Function · readTitle
-# Structs aid the editor. Requests still need runtime checks.
-# In the body    cleanTitle input.title
-# Example    readTitle input
+# The structs describe expected input to the editor. A caller can still
+# omit the whole payload or send a title that is blank after trimming.
 readTitle = (input) :: String ->
   unless validTitle input?.title
     panic problem 400, "Enter a task between 1 and #{titleLimit} characters."
   cleanTitle input.title
 
-# Function · checkTarget
-# Validate the requested Todo identifier and revision before accepting an edit.
-# Condition    unless _.isString(item?.id) and item.id.length is 36
-# Example    checkTarget input
+# This checks ID length and revision range. The repository still has to
+# find that exact revision among the current viewer's tasks.
 checkTarget = (item) ->
   unless _.isString(item?.id) and item.id.length is 36
     panic problem 400, 'Invalid task.'
   unless Number.isSafeInteger(item.revision) and item.revision > 0
     panic problem 400, 'Invalid revision.'
 
-# Function · requireChange
-# Translate a failed repository edit or delete into a reload prompt.
-# Condition    unless result
-# Example    requireChange waitForIt ctx.todos.change ctx.viewerId, input, fields
+# A failed edit returns nothing and a failed removal returns no. Both
+# mean the browser needs a fresh list before the next attempt.
 requireChange = (result) ->
   unless result
     panic problem 409, 'This task changed. Reload the list before trying again.'
   result
 
-# Callback · serverFn
-# In todos server, the callback evaluates ctx.todos.list ctx.viewerId.
-# Example    listTodos = serverFn (input, ctx) -> …
+# Fetch the whole list even on a filtered page so the count stays accurate.
 listTodos = serverFn (input, ctx) ->
   ctx.todos.list ctx.viewerId
 
-# Callback · serverFn
-# In todos server, the callback evaluates ctx.todos.add ctx.viewerId, readTitle input.
-# Example    addTodo = serverFn (input :: NewTodo, ctx) -> …
+# Only the title comes from the form. The repository assigns the ID and
+# starts the task unfinished under the viewer from the verified session.
 addTodo = serverFn (input :: NewTodo, ctx) ->
   ctx.todos.add ctx.viewerId, readTitle input
 
-# Callback · serverFn
-# Validate the task identity and revision before saving a normalized title for the current viewer.
-# In the body    requireChange waitForIt ctx.todos.change ctx.viewerId, input, fields
-# Example    renameTodo = serverFn (input :: Rename, ctx) -> …
+# Pass the editor's original revision through unchanged. Build the update
+# separately so extra fields in the request cannot change completion.
 renameTodo = serverFn (input :: Rename, ctx) ->
   checkTarget input
   fields = {title: readTitle input}
   requireChange waitForIt ctx.todos.change ctx.viewerId, input, fields
 
-# Callback · serverFn
-# Require a boolean completion flag and a matching task revision before changing the stored status.
-# In the body    requireChange waitForIt ctx.todos.change ctx.viewerId, input, {done: input.done}
-# Example    setDone = serverFn (input :: Completion, ctx) -> …
+# The checkbox sends the desired state. Reject strings such as 'false',
+# which would be truthy if we simply tested the field in a condition.
 setDone = serverFn (input :: Completion, ctx) ->
   checkTarget input
   unless _.isBoolean input.done
     panic problem 400, 'Choose a completion state.'
   requireChange waitForIt ctx.todos.change ctx.viewerId, input, {done: input.done}
 
-# Callback · serverFn
-# Remove only the targeted revision and report a conflict if the task changed in the meantime.
-# In the body    requireChange waitForIt ctx.todos.remove ctx.viewerId, input
-# Example    removeTodo = serverFn (input :: Target, ctx) -> …
+# A revision is required even for removal. Another tab may have renamed
+# the task since this browser last displayed it.
 removeTodo = serverFn (input :: Target, ctx) ->
   checkTarget input
   requireChange waitForIt ctx.todos.remove ctx.viewerId, input

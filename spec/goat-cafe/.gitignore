@@ -1,5 +1,6 @@
 # Earvin takes its source snapshot from Git. Leave each machine's secrets,
 # builds, installed packages, logs and local databases out of that snapshot.
+secrets.mamba
 .env*
 .earvin/
 .wardell/

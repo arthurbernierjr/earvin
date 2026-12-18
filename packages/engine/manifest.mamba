@@ -3,7 +3,10 @@
 # walks the preset alongside the supplied members. This lets failures point
 # at an offending field without including an operator's input in the error.
 # When changing the preset, check the initializer in cli/template.txt and
-# the route rules in routes.mamba. Extra secret names declare versions only.
+# the route rules in routes.mamba. The signed Wardell policy declares
+# secret names for version checks. Guided mode also accepts a compact
+# destination with origin or recipe, and a separate explicit preset form.
+# Guided values are read later by cli/runtime-settings.mamba.
 #
 # Read earvin.mamba as data. Parsing is the only compiler operation allowed here.
 # Never import the manifest, compile its expressions or echo a literal in a diagnostic.

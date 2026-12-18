@@ -2,7 +2,13 @@
 
 The [CLI](cli/README.md) and [engine](engine/README.md) build together from the repository root. The CLI selects an operation and formats the result. The engine checks the application, prepares releases, manages the processes that serve them and keeps the deployment history.
 
-For a first read, follow one archive through these calls.
+## Guided SSH deployments
+
+For `earvin .`, follow the [guided source tour](../README.md#trace-a-guided-deployment). Start at [guide.mamba](cli/guide.mamba) and find the return for preview. After that point a deployment needs a Git revision and an operator decision. [ubuntu.mamba](cli/ubuntu.mamba) assembles the server commands. [portable.mamba](cli/portable.mamba) handles the launch details for a Node service or static directory. If you change the settings format, compare [the reader](cli/runtime-settings.mamba) with [the documented example](../README.md#keep-credentials-off-github).
+
+## Signed releases
+
+Follow one archive through these calls.
 
 1. [The command entry point](cli/earvin.mamba) reads the project directory and binding **versions**. [Planning](engine/plan.mamba) checks the manifest, dependencies and Git source, then returns the fingerprint for review.
 2. [The builder](engine/builder.mamba) repeats that check with the reviewed fingerprint, builds twice from the checked snapshot and signs matching output. [Archive verification](engine/archive.mamba) identifies the resulting file by its own SHA-256 digest.

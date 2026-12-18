@@ -1,4 +1,5 @@
-# Seed only the disposable store. The supervisor never seeds, even on restart.
+# Only setup requests seeding. Starting or restarting a serving candidate
+# must reuse the disposable store without overwriting customer data.
 # withStore pairs a temporary cluster with independent app and session keys.
 # setup approves initialization and seeding separately for one exact digest.
 # withPrivate measures startup, runs the caller's checks, then stops the

@@ -1,7 +1,7 @@
 # Earvin runs npm run smoke against the candidate's loopback address.
 # Fetch the filtered page without running browser scripts to check server
 # rendering. The next request deliberately carries no cookie or body.
-# A 403 shows the action rejected the request before validating a title.
+# Expect 403 here. A 400 would suggest the request reached title validation.
 # Neither probe follows redirects to another service.
 grab assert from 'node:assert/strict'
 origin = process.env.EARVIN_CANDIDATE

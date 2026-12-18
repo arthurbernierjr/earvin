@@ -1,4 +1,5 @@
-# A path belongs to exactly one list. Pages include the root first, guarded
+# Declare each route string once. A literal URL can still match a pattern
+# such as /api/items/:id. Pages include the root first, guarded
 # API paths must be literal, and endpoints can use a single-segment :id or
 # a supported Kofu transport path. Keep these rules in step with the probes.
 # pattern interpolates only checked segments into an anchored NGINX match.

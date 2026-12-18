@@ -205,7 +205,9 @@ identify = (config,host) ->
   id
 
 # The same routine drives an interactive terminal and the isolated test
-# transport. Only an exact domain confirmation can cross the SSH boundary.
+# transport. Preview returns before Git, secrets and SSH. Reading a saved
+# site's status can contact Ubuntu immediately. Deploy and stage wait for
+# the operator to type the exact domain before sending the build.
 guide = (command, args, io) ->
   {ask, say, run, home, pack} = io
   folder = join home,'.config','earvin','hosts'

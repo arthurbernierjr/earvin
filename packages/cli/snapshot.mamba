@@ -1,6 +1,8 @@
-# Send only the active Git tree, runtime files and managed database over
-# the existing SSH stream. All fragments use the same site layout as deploy.
-# No helper survives the connection and no repository credential is packed.
+# Build the SSH commands for guided backup and restore. A shared site lock
+# keeps the selected release in place while capture reads its Git commit,
+# settings, managed data and optional uploads. Application writes can still
+# happen. External database clients run on the workstation. Import checks
+# for an unused site before writing the recovered data.
 grab {runtime,layout,routing} from './ubuntu'
 
 # Compile this small function with Earvin and run it as the site account.

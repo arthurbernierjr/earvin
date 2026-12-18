@@ -9,32 +9,21 @@ grab {Komponent, Outlet} from '@codecomeup/kofu/core'
 grab {listTodos} from '../api/todos.server'
 grab {TodoPage} from './pages/TodoPage'
 
-# Blueprint · TaskLayout
-# Render the child page selected by the root or filtered route.
-# Methods    present
-# Example    make TaskLayout
+# Both URLs enter through this parent. The matched child owns the board.
 blueprint TaskLayout inheritsFrom Komponent
-  # Method · TaskLayout.present
-  # Describe the TaskLayout view for Kofu. Rendering collects its child nodes and reactive reads.
-  # In the body    Outlet @props
-  # Example    @present()
+  # Forward the router's props so the child receives its loader data.
   present: -> Outlet @props
 
-# Function · filterName
-# Translate the URL filter slug to the label used by the Todo view.
-# Example    filterName slug
+# The root route already represents All. Only the two narrower views
+# need a URL slug translated to a display label.
 filterName = (slug) ->
   consider slug
     when 'active' then 'Active'
     when 'done' then 'Done'
 
-# Keep one live collection across filters. Direct visits still use the
-# authenticated server loader and transfer exactly one list of public rows.
-# Function · load
-# Keep one live collection across filters. Direct visits still use the authenticated server loader and
-# transfer exactly one list of public rows.
-# Condition    if tasks then tasks.toJSON() otherwise listTodos nothing, context
-# Example    load input, context, scope
+# On a direct visit there is no collection yet, so listTodos needs the
+# server's verified context. Later filter changes can supply plain loader
+# rows from the store without another request.
 load = (input, context, scope) ->
   tasks = scope.store.get().tasks
   if tasks then tasks.toJSON() otherwise listTodos nothing, context

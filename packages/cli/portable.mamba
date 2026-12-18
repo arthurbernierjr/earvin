@@ -1,7 +1,9 @@
 # Shared launch details for ordinary GitHub projects. All script names,
 # paths and checks arrive from the literal manifest schema. Only the
 # unprivileged application account installs packages and runs builds.
-# A plain HTML checkout and a dependency-free Node entry need no npm step.
+# A Node entry can skip npm when there is no package manifest. With one,
+# the lockfile selects npm ci and its absence selects npm install. Static
+# sites only need npm when the operator requested a build.
 build = (config) ->
   compile = if config.build then "web npm run #{config.build}" otherwise ':'
   """

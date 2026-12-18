@@ -1,5 +1,8 @@
 # Bundle once and render all diagrams from the same Remotion timeline.
 # Run with Node and the MambaScript register hook in the studio directory.
+# Pass a scene name to refresh both the poster and movie. Without a name
+# the loop fills missing files only, so changing a shared drawing routine
+# requires an explicit render of each affected scene.
 fs = require 'node:fs'
 {resolve,join} = require 'node:path'
 {cs2js} = require 'mambascript'

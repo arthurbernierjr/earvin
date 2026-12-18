@@ -1,6 +1,8 @@
-# External databases use workstation clients. Only contact an explicitly
-# supplied URI that matches the protected live setting. Never turn a remote
-# environment file into an instruction to connect somewhere unexpected.
+# Run database clients on the workstation. For backup, compare the owner's
+# EARVIN_SOURCE_URI with the protected live setting before connecting.
+# For restore, EARVIN_RESTORE_URI must point away from the source. MongoDB
+# adds a suffix to the destination name. Reconnecting the replacement app
+# is a separate decision in rescue.mamba.
 grab fs from 'node:fs'
 grab {join} from 'node:path'
 grab {parseEnv} from 'node:util'

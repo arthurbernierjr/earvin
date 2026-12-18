@@ -9,45 +9,32 @@ grab {Todo} from './Todo'
 grab {listTodos, addTodo, removeTodo} from '../../api/todos.server'
 grab {matchesFilter} from '../../shared/todos'
 
-# Blueprint · TodoList
-# Add and remove rows only after the viewer's server action succeeds.
-# Methods    createTask, removeTask, refresh, visible
-# Example    make TodoList
+# Kofu uses this model for both the initial loader rows and later additions.
 blueprint TodoList inheritsFrom Collection
   model: Todo
 
-  # Method · TodoList.createTask
-  # Create task.
-  # In the body    @add saved, {at: 0}
-  # Example    @createTask title
+  # The saved row already has its permanent ID, so even the first render
+  # can use that ID as the editor's key.
   createTask: (title :: String) ->
     saved = waitForIt addTodo {title}
     @add saved, {at: 0}
 
-  # Method · TodoList.removeTask
-  # Remove task.
-  # In the body    @remove todo
-  # Example    @removeTask todo
+  # Keep the row on screen if another tab has changed it. The rejected
+  # action passes back to TodoPage.run before we remove anything.
   removeTask: (todo) ->
     waitForIt removeTodo todo.target()
     @remove todo
 
-  # Method · TodoList.refresh
-  # Fetch the latest task records and update the collection from the returned data.
-  # In the body    @reset todos
-  # Example    @refresh()
+  # Replace the contents in place so the router store and the board's
+  # event listeners still point to this collection.
   refresh: ->
     todos = waitForIt listTodos()
     @reset todos
 
-  # Method · TodoList.visible
-  # Select the rows matching the current filter while preserving the underlying collection.
-  # In the body    _.filter @models, matches
-  # Example    @visible filter
+  # A task hidden by the current filter still counts toward the total.
   visible: (filter :: String) ->
-    # Function · matches
-    # In TodoList.visible, matches evaluates matchesFilter task.attributes, filter.
-    # Example    matches task
+    # The shared predicate reads plain fields. Filter the models themselves
+    # so the selected rows keep their rename and toggle methods.
     matches = (task) -> matchesFilter task.attributes, filter
     _.filter @models, matches
 

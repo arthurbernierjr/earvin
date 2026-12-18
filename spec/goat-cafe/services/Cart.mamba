@@ -3,9 +3,10 @@
 # on the menu but increments the same line at its original quoted price.
 # Removing that line and adding it again takes a fresh snapshot.
 #
-# A competing line edit can retry against the same open order. Checkout
-# gets one guarded attempt, so a second submission cannot pay a replacement
-# cart. The paid order keeps its ID and lines for the history view.
+# A line edit can retry on the same unpaid order. Checkout looks up the
+# customer's current cart once per request and makes one guarded attempt.
+# If the reply is lost, check history before submitting again. A new
+# request could pick up a different cart.
 grab {problem} from '@codecomeup/wardell'
 grab LineItem from '../models/LineItem.mamba'
 grab Order from '../models/Order.mamba'

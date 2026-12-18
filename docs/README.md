@@ -4,9 +4,13 @@
 
 Start with [the guided terminal workflow](../README.md). The [advanced Linode guide](linode.md) covers the separate signed deployment mode. The [architecture guide](architecture.md) shows where a release goes and which processes handle requests.
 
+For a guided site, start with [what belongs in Git](../README.md#keep-credentials-off-github), [rollback](../README.md#see-what-changed-and-roll-back) or [guided recovery](../README.md#restore-a-guided-site). To contribute, [follow a guided deploy](../README.md#trace-a-guided-deployment) and try the catalog test.
+
 The numbered guides record how Earvin grew. Early examples use a single cafe and describe the checks available at the time. For a new application, read the [signed route requirements](phase-11.md) before building. Rebuild any older release you intend to serve if it lacks those routes, including a rollback target.
 
 ## Choose the right recovery procedure
+
+The table below covers the signed release engine. A guided SSH site uses the commands linked above.
 
 | What happened? | Where to start |
 | --- | --- |

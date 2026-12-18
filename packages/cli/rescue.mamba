@@ -1,5 +1,7 @@
-# Stream both new and legacy encrypted points. Work below a temporary
-# owner-only directory until authentication, Git and database checks pass.
+# Start at recover for guided backup, offline verification and restore.
+# Reopen even a newly captured backup. Check its identity, reconstructed
+# Git commit and data before saving it or offering restore destinations.
+# Keep staging private. A local export includes plaintext credentials.
 grab fs from 'node:fs'
 grab {join,resolve} from 'node:path'
 grab {tmpdir} from 'node:os'

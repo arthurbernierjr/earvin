@@ -6,8 +6,9 @@ grab * as ubuntu from './ubuntu'
 versionPattern = /^(0|[1-9]\d{0,7})\.(0|[1-9]\d{0,7})\.(0|[1-9]\d{0,7})$/
 notePattern = /^[\x20-\x7e]{1,140}$/
 
-# Only validated digits and base64 reach the remote command. Display the
-# SHA before confirmation so a regular update cannot be mistaken for a stage.
+# Collect a version and one line of notes before reserving the spare slot.
+# Encode notes for transport. guide.mamba shows the commit and asks for
+# the exact domain after this function returns.
 prepare = (target,io) ->
   unless target.marker and target.kind in ['node','static']
     panic make Error 'Stage a guided Node or static site after its first deployment'

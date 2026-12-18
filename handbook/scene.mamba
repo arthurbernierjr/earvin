@@ -1,5 +1,8 @@
 # Draw one scene at a time in Remotion. Paths use a normalized length so
 # the same 6-second clock can carry a request over straight or curved links.
+# render.mamba supplies trusted scenes.json data before bundling. Match the
+# layout to the order of the items. A snake reads the bottom row backwards,
+# while independent lanes both read left to right.
 React = require 'react'
 {Composition,registerRoot,useCurrentFrame} = require 'remotion'
 h = React.createElement
@@ -43,7 +46,7 @@ wire = (d,c,t) ->
   offset = 80 - ((t % 1) * 1130)
   """<path d="#{d}" fill="none" stroke="#{c}" stroke-opacity=".53" stroke-width="3" marker-end="url(#a#{c.slice(1)})"/>
   <path d="#{d}" pathLength="1000" fill="none" stroke="#{c}" stroke-width="6" stroke-linecap="round" stroke-dasharray="75 1200" stroke-dashoffset="#{offset}"/>"""
-# Three layouts for networks, activation timelines and two parallel lanes.
+# Route the connectors behind the cards for each network or timeline.
 draw = (spec,t) ->
   [tag,title,footer,layout,items] = spec
   nodes = []

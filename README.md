@@ -13,18 +13,24 @@ checks and the fixtures, system tools and reference builds they need.
 
 This beta has two deployment workflows. The guided CLI below handles Git, npm, NGINX and optional public HTTPS. The separate signed release engine builds twice, starts a private candidate and requires approval to switch traffic. Its current preset uses Wardell, Kofu and PostgreSQL with Goat Cafe and Todo as reference applications.
 
+**I want to launch my app.** [Install Earvin](#install-the-beta), [set up your server](#your-first-site-on-ubuntu), [pick a recipe](#choose-a-maintained-recipe) and [check the files that go into Git](#keep-credentials-off-github). Finish with [the guided deployment](#guided-ubuntu-deployment). You can stop there.
+
+**I want to understand or change Earvin.** [Trace a guided deployment](#trace-a-guided-deployment) from a terminal prompt to an NGINX switch, [run a focused test](#make-a-first-contribution) or [follow a signed release](#follow-a-release-through-the-source) through the separate engine.
+
+> **Before your first commit** — Treat `earvin.mamba` as public. Commit the recipe and the names of required settings. Never put passwords, tokens, private keys or database URLs with credentials in this file. For a guided Node service, keep values in ignored `secrets.mamba`. The full [Kofu + Wardell release manifest](#add-guided-hosting-to-a-full-kofu-and-wardell-release-manifest) has a separate credential setup. [Check your ignore rules first](#keep-credentials-off-github). Installing Earvin does not edit your app’s `.gitignore`.
+
 ## Install the beta
 
 Earvin is a deployment CLI for an Ubuntu server you control. It runs on your workstation and connects over SSH. Start with a disposable server and a repository you trust. Review what the app does at startup before handing it production credentials.
 
-Use a Linux x64 workstation with Node.js 24, npm, Git and OpenSSH. The guided path targets Ubuntu x64. You can try a project preview without connecting to a server. Use the beta tag when installing from npm.
+Use a Linux x64 workstation with Node.js 24, npm, Git and OpenSSH. The guided path targets Ubuntu x64. You can try a project preview without connecting to a server. The CLI has one runtime npm dependency, `mambascript@2.0.4`, with no further packages in its runtime tree. Marked and Playwright support development. Your app and the tools on Ubuntu have their own requirements. If you have the beta archive, run `npm install --global ./codecomeup-earvin-0.1.0-beta.1.tgz` in its directory. Once the beta is published, use the npm tag instead.
 
 ```sh
 npm install --global @codecomeup/earvin@beta
 earvin recipes
 ```
 
-For example, put this `earvin.mamba` at the root of a Node app that has an npm start script. Replace the hostname and GitHub repository. Make the server listen on `process.env.HOST` and `process.env.PORT`. It should answer a GET request at `/`. Commit the manifest and push it to the project’s main branch.
+For example, put this `earvin.mamba` at the root of a Node app that has an npm start script. Replace the hostname and GitHub repository. Make the server listen on `process.env.HOST` and `process.env.PORT`. It should answer a GET request at `/`. After checking the [ignore rules](#keep-credentials-off-github), commit the manifest and push it to the project’s main branch.
 
 ```mamba
 shop =
@@ -118,7 +124,7 @@ earvin . --preview
 earvin .
 ```
 
-During setup, open the repository settings link Earvin prints. Choose **Deploy keys → Add deploy key**, name it for the site, paste the public line shown by Earvin and leave **Allow write access** unchecked. Save it, return to the terminal and type `ready`. The private half stays on the VM. Use a separate [GitHub deploy key](https://docs.github.com/en/authentication/connecting-to-github-with-ssh/managing-deploy-keys) for each repository. If this is your first recipe, use the example just below before running these commands.
+During setup, open the repository settings link Earvin prints. Choose **Deploy keys → Add deploy key**, name it for the site, paste the public line shown by Earvin and leave **Allow write access** unchecked. Save it, return to the terminal and type `ready`. The private half stays on the VM. Use a separate [GitHub deploy key](https://docs.github.com/en/authentication/connecting-to-github-with-ssh/managing-deploy-keys) for each repository. If this is your first recipe, use the [Kofu and Wardell example](#start-with-kofu-and-wardell) before running these commands.
 
 ## Guided Ubuntu deployment
 
@@ -436,24 +442,91 @@ Use script names, never shell commands. This first adapter targets a single Node
 
 ### Keep credentials off GitHub
 
-Skip this step for an app with no secrets. Otherwise add `secrets: ['DATABASE_URL', 'API_TOKEN']` to `app` at the same indentation as `health`. Only the names go in the public manifest. **Before creating** `secrets.mamba`, add this line to the repository's `.gitignore`.
+Suppose the catalog API calls a supplier. Your teammate needs to know the app expects `API_TOKEN`. Only the people operating the service need the token itself. **Commit `earvin.mamba` with names only. Never paste credentials into it, even in a comment or a private repository.** Earvin reads the project after Git can already have shared it.
 
-```text
-/secrets.mamba
+**1. Set the boundary first.** Work at the root of the app’s Git repository. Merge these lines into its `.gitignore` before creating any private file. Installing Earvin leaves your Git rules alone. The same block ships in [packages/cli/gitignore.txt](packages/cli/gitignore.txt).
+
+```gitignore
+# Earvin reads these on the operator's computer. Commit earvin.mamba.
+secrets.mamba
+.env*
+.npmrc
+*.key
+*.pem
+node_modules/
+production.env
+runtime.env
+.earvin/
+.earvin-local/
+*.earvin-key
+*.earvin-backup
+.earvin-recovery-*/
+earvin-verify-*/
 ```
 
-Create `secrets.mamba` beside `earvin.mamba`, restrict its permissions to your account and replace both example values locally.
+Check Git’s decision from that same folder.
+
+```sh
+git check-ignore -v -- secrets.mamba
+git ls-files -- secrets.mamba
+```
+
+The first command should show the matching rule from your project’s `.gitignore`. The second must print **nothing**. Stop if either result differs. Git can track a file that someone added before the rule existed or added by force. Guided deployment also refuses a commit containing `.env` files, including `.env.example`. Use a name such as `settings.example` for a public list of placeholders.
+
+**2. Write the shared recipe.** Save this as `earvin.mamba` beside `package.json`. Replace the GitHub owner, repository and hostname. This example assumes `npm start` and a working `/healthz` route. Its first deployment stays private. For a public site, set `exposure: 'https'` before registering the hostname and complete [DNS setup](#4-point-dns-at-the-vm).
+
+```mamba
+catalog =
+  recipe: 'node'
+  origin: 'https://catalog.example.com'
+  repository: 'OWNER/catalog'
+  branch: 'main'
+  exposure: 'private'
+  health: '/healthz'
+  secrets: ['API_TOKEN', 'SUPPLIER_ID']
+share catalog
+```
+
+`catalog` is a local name. `share catalog` gives Earvin that same object. Indent every field equally. Use one assignment and one matching `share` in each file. Earvin reads literal data. Imports, function calls and computed settings are rejected. Leave out `secrets` and skip the private file if your app needs no values.
+
+**3. Preview before handling a key.** Run `earvin . --preview`. Look for `catalog.example.com`, `main`, `private`, `/healthz` and `Runtime settings · 2 declared`. This works before the private file exists. It checks the recipe and counts the names. It cannot tell you whether your supplier will accept the token, whether Git ignored the file or whether the server is reachable.
+
+**4. Supply private values locally.** On Linux, create the file with owner-only permissions. If the file already exists, check that it is a regular file you own and edit it in place. Keep the values out of shell commands and terminal recordings.
+
+```sh
+(umask 077 && set -C && : > secrets.mamba)
+```
+
+For an existing regular file you own, run `chmod 600 secrets.mamba`. Open `secrets.mamba` in a local editor. Replace these two placeholders there. The object in this file must be called `secrets`.
 
 ```mamba
 secrets =
-  DATABASE_URL: 'replace-locally'
-  API_TOKEN: 'replace-locally'
+  API_TOKEN: 'replace-with-your-supplier-token'
+  SUPPLIER_ID: 'replace-with-your-account-id'
 share secrets
 ```
 
-Use uppercase application keys and one nonempty single-line string per key. Leave networking, Node, PM2 and shell controls to Earvin. The CLI checks the ignore rule and exact key set at deploy time. If you previously committed a real credential, rotate it. Adding an ignore rule cannot erase it from history.
+The app reads `process.env.API_TOKEN` and `process.env.SUPPLIER_ID` at runtime. Use one nonempty, single-line string per key, including numeric IDs. Avoid values containing both kinds of quote. Match the names exactly, with no duplicates or extras. Use at most 128 names, each starting with an uppercase letter and containing up to 96 uppercase letters, digits or underscores in total. Earvin reserves launch controls such as `HOST`, `PORT`, `PATH` and `NODE_OPTIONS`.
 
-Values travel over SSH standard input into a restricted file for the new slot. Node reads it at startup. To rotate a value, edit the ignored file and redeploy. The previous slot can retain its old values. Files are plaintext on disk. Run only trusted repositories. Build scripts and the running app share an OS account, so code under that account can read its existing slot files. Keep credentials out of build output, application logs and HTTP responses.
+| If your app uses | What to put in the private file |
+| --- | --- |
+| A managed PostgreSQL or SQLite database | Earvin supplies `POSTGRES_URI` or `SQLITE_FILE`. Leave that key out of both lists. |
+| `database: 'external-postgres'` or `database: 'mongodb'` | Add the real `POSTGRES_URI` or `MONGO_URI` here. Earvin adds its name to the required set automatically. |
+| Kofu | Leave the origin and session key to Earvin. The full reference Kofu + Wardell recipe manages its own credentials. |
+| A static website | Omit the private file. A browser can read anything you ship in the site. Keep private API calls in a server app. |
+
+**5. Check what you are about to share.** Stage the two public files by name. Review the staged file list and the contents of `earvin.mamba` in your editor. Repeat both Git checks above. If the project is otherwise ready, commit the public files and push the configured branch. Start `earvin .` and follow the [deployment prompts](#guided-ubuntu-deployment).
+
+```sh
+git add -- .gitignore earvin.mamba
+git diff --cached --name-only
+git check-ignore -v -- secrets.mamba
+git ls-files -- secrets.mamba
+```
+
+**If a value slipped into Git**, stop the push. For a staged private file, `git rm --cached -- secrets.mamba` removes the index entry while keeping the local copy. For a value in the manifest, remove it and stage the corrected manifest. If a credential entered history or was shared, revoke or rotate it immediately. Removing a file from the latest revision leaves earlier copies intact. Follow [GitHub’s sensitive data guidance](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/removing-sensitive-data-from-a-repository) and review [how Git ignores files](https://git-scm.com/docs/gitignore) before resuming.
+
+**Where do the values go?** For a guided Node deployment with declared settings, Earvin checks Git’s ignore decision and the exact key set. It sends the settings over SSH standard input to a restricted plaintext file for the new slot. Node reads it at startup. Deploy only trusted repositories. Build scripts and the running app share an OS account that can read existing slot files. Keep credentials out of build output, logs and responses. To rotate a token, edit the local file and redeploy. Verify the new service, revoke the old token and remember that a rollback may bring back a worker configured with the old value.
 
 ### Deploy a static build
 
@@ -511,7 +584,7 @@ earvin check spoon.earvin.test
 
 **For the next release**, update the pinned commit to the current branch tip, reopen the folder and select **update**. Earvin refuses a different Git revision. Each guided deployment keeps build directories on disk. Monitor disk space. The guided CLI can switch back one build. For an encrypted copy of a guided Node or static site, see [Back up a guided site](#back-up-a-guided-site). The signed release engine has its own retention and interruption recovery procedures.
 
-### Add guided hosting to a full Kofu + Wardell release manifest
+### Add guided hosting to a full Kofu and Wardell release manifest
 
 Start with the app's existing manifest. Add this block alongside `production`. Keep your actual repository name and intended production origin in the manifest. Commit the project at its own Git root and push that exact revision before deployment.
 
@@ -604,12 +677,36 @@ The receiver controls the proxy. Customers never contact the agent. The private 
 
 ## Choose your starting point
 
-- **Deploy the cafe over SSH.** Follow the [Linode walkthrough](docs/linode.md) on a fresh host. Start with the private check before exposing a hostname.
+- **Set up the signed receiver for the cafe.** Follow the [Linode walkthrough](docs/linode.md) on a fresh host. Start with the private check before exposing a hostname.
 - **Understand a failed switch.** Open the [operator guide](docs/README.md) to distinguish a rollback from restart, reconciliation or database restoration.
 - **Inspect the implementation.** Read the [CLI entry points](packages/cli/README.md), then the [engine guide](packages/engine/README.md). The [service definitions](systemd/README.md) show which account owns each process.
 - **Run the evidence yourself.** The [application fixtures](spec/README.md), [test guide](tests/README.md), [benchmarks](benchmarks/README.md) and [build utilities](tools/README.md) live in the source checkout. Run `npm run docs` to build the offline handbook and open `artifacts/handbook/index.html`.
 
 Use the full source checkout for the examples, tests and handbook. The server kit includes the built CLI, engine, MambaScript and a copy of Node. It omits the example projects and test harness. Wherever this guide uses `earvin`, a built checkout can use `dist/cli/earvin.js` and the unpacked server kit can use `/opt/earvin/node /opt/earvin/dist/cli/earvin.js`.
+
+## Trace a guided deployment
+
+Imagine that your catalog health check passes on your laptop and fails on the VM. What stops a bad build from taking over the domain? Start with a checkout and follow one `earvin .` call. The guided path uses SSH. The signed archive workflow has its own receiver and [a separate source tour](#follow-a-release-through-the-source).
+
+1. **What did the operator ask for?** In [the CLI entry point](packages/cli/earvin.mamba), follow a folder argument into [guide](packages/cli/guide.mamba). [The manifest reader](packages/engine/manifest.mamba) inspects the syntax tree without running the file. [Recipe selection](packages/cli/recipes.mamba) turns the fields into a launch plan. For our catalog the plan says `npm run start`, a private port and `/healthz`. Find the early return for `--preview`. Everything below it still has to succeed.
+2. **Which bytes will run?** Follow `revision` into [the Git checks](packages/engine/source.mamba). Compare the reviewed commit with the branch pushed to GitHub. The VM fetches that revision. Your local working directory stays on your laptop. The exception worth following is the [runtime settings reader](packages/cli/runtime-settings.mamba). It takes the values from the ignored file and returns bytes for SSH standard input.
+3. **Where does the new process start?** In [ubuntu.mamba](packages/cli/ubuntu.mamba), look for `release`, the site lock and the selection of the spare port. [portable.mamba](packages/cli/portable.mamba) builds under the application account and passes Node the path to the settings file for that port. PM2 starts a second process. For static sites, follow `staticFiles` instead. NGINX serves a new directory.
+4. **What if the catalog fails?** Find `exit 75` in the release script and its translation in `guide.mamba`. On an ordinary Node update, a candidate that never answers its health check is removed before `publish` can move the route. Customers keep the previous worker. On a first deployment there is no previous worker. Check the app’s port binding and health route before retrying. A passing HTTP check says nothing about the correctness of the supplier’s prices.
+5. **Who decides when to switch?** A normal deploy joins `release` and `publish` under one lock. Staging joins `release` and `stage` instead. Follow the ticket hash in [versions.mamba](packages/cli/versions.mamba) to see how approval stays tied to that candidate even if someone reuses its version label. A subsequent `earvin check` uses the host profile saved on the workstation. [Incident history](packages/cli/incidents.mamba) records changes there too.
+
+### Make a first contribution
+
+Start with a question you can answer without an Ubuntu server. For example, can a new developer follow the two-file recipe without committing a token? From the repository root on Linux x64 with Node 24, Git and npm, try the focused example check.
+
+```sh
+npm ci --ignore-scripts
+npm run build
+node -r mambascript/register --test --test-name-pattern="README catalog" tests/guide.mamba
+```
+
+Open [the guided tests](tests/guide.mamba) beside the [two-file example](#keep-credentials-off-github). Trace the fake token through the temporary Git checkout. Change one required name in your working copy of the example, run the test again and explain the mismatch. Undo that edit before submitting a change. This check uses local files and Git only.
+
+Edit the MambaScript in `packages/`. The build replaces the JavaScript in `dist/`. For a behavior change, show the failure in a focused test first. Include the command, expected result and actual result with synthetic data. Check the [test guide](tests/README.md) and [host prerequisites](#run-the-independent-checks) before running the full suite. Run `npm run coverage` for the compiled runtime and `npm run test:install` for an independent installation. For a documentation change, run `npm run docs` and read the resulting page. Keep private profiles and real deployment logs out of the diff.
 
 ## Follow a release through the source
 

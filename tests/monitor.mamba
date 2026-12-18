@@ -1,5 +1,5 @@
 # Exercise the private journal with deterministic clocks, failure sequences,
-# a concurrent writer and the actual installed command's offline resolver.
+# a concurrent writer and the built CLI with offline.mamba forcing DNS failure.
 # A two-host scan changes symptoms one sample at a time so the tests can
 # distinguish an open incident, a changed diagnosis and a verified recovery.
 # Reopen SQLite between checks to inspect retention, stale observations and

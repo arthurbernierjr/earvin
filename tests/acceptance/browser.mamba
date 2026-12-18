@@ -1,7 +1,8 @@
 # Open three Chromium sessions, each with its own account and $13.85 cart.
 # The beforeCheckout hook can switch releases while all three
-# tabs still hold the original JavaScript. Edit each cart against the new
-# API, reload to pick up the new bundle, then check out with the same token.
+# tabs still hold the original JavaScript. With switched set, each tab
+# edits its cart against the new API before reloading. Every run checks
+# the saved token and total before checkout.
 #
 # In a switch rehearsal the restart hook rolls back after payment. Exercise
 # the newer handlers against the older API before reloading and rebooting.

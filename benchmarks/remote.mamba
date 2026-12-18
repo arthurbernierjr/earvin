@@ -49,8 +49,8 @@ trial = (env, a, b, run) ->
     {origin, state} = waitForIt call 'preflight'
     assert.equal state, 'idle'
     preflightMs = performance.now() - start
-    # A separate CLI invocation has no open connection. Measure that path
-    # too, including reading the profile, parsing the pin and a new TLS socket.
+    # Use a new TLS socket in this process. Timing includes a profile read,
+    # but the certificate verifier may already be cached.
     start = performance.now()
     fresh = waitForIt remote profile, 'preflight', [], yes
     freshPreflightMs = performance.now() - start

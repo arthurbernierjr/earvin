@@ -39,6 +39,9 @@ attempt
   # Exercise the installed owner commands without a checkout or a live server.
   installed = join folder, 'node_modules/@codecomeup/earvin'
   assert.match fs.readFileSync(join(installed,'docs/phase-15.md'),'utf8'),/earvin restore/
+  # The recipe guard belongs in the consumer's Git project. npm must
+  # deliver the copyable rules without packing a real settings file.
+  assert.match fs.readFileSync(join(installed,'packages/cli/gitignore.txt'),'utf8'),/^secrets\.mamba$/m
   forEvery name in ['agent','receiver']
     unit = fs.readFileSync join(installed, 'systemd', 'earvin-' + name + '.service'), 'utf8'
     assert.ok unit.includes 'dist/cli/earvin.js ' + name

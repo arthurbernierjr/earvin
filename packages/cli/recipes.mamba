@@ -1,6 +1,7 @@
-# Turn a literal deployment recipe into the two kinds of work Ubuntu
-# can do today. A recipe owns application conventions. NGINX, database
-# preparation, the PM2 slots and the SSH transport stay independent.
+# Resolve a recipe from explicit fields or the Kofu and Wardell dependencies.
+# Most apps receive a node or static preset. fullStack deliberately leaves
+# preset unset so the reference apps keep their test, seed and smoke steps
+# in ubuntu.mamba. A custom recipe still needs a node or static base.
 grab {readInput} from '../engine/source'
 grab {checkPackages,readJson} from '../engine/plan'
 

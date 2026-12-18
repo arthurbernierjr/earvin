@@ -1,5 +1,6 @@
-# Terminal-only presentation. The same deployment prompts accept plain
-# lines on a pipe. Never echo a host address or identity path in a TTY.
+# Draw the guided menu when both streams are terminals. Callers mark
+# sensitive answers for masking. Restore normal input even on cancellation
+# so SSH can prompt for a host key. guide.mamba handles piped answers.
 # Menus wrap at the ends and cancel without accepting a default action.
 gold = '\x1b[1;38;5;221m'
 white = '\x1b[1;97m'

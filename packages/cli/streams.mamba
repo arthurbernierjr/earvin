@@ -1,6 +1,7 @@
-# Stream guided recovery points with bounded RAM. The SSH descriptor and
-# temporary plaintext live in a private directory. No decrypted line is
-# interpreted until GCM and the selected filename checksum both pass.
+# Stream version 2 recovery points to private files. Legacy backups go
+# through vault.decrypt, which holds the archive in memory. For a saved
+# backup call openPoint before split so authentication and the checksum
+# from the filename both pass before interpreting any decrypted field.
 grab fs from 'node:fs'
 grab {join} from 'node:path'
 grab {createHash,createCipheriv,createDecipheriv,randomBytes} from 'node:crypto'

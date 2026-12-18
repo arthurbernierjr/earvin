@@ -1,6 +1,7 @@
-# Exercise the actual prompt flow with the two real app manifests, a
-# temporary checkout and a recording SSH transport. Parse every command
-# with Bash in no-execution mode. Never provision a host during this suite.
+# Drive the guided prompts with temporary projects and recorded SSH calls.
+# Check remote scripts with bash -n. Firewall tests run Bash locally with
+# stand-ins for UFW and systemd. The legacy static listener binds to
+# loopback. No test in this suite provisions a VM.
 grab {test} from 'node:test'
 grab assert from 'node:assert/strict'
 grab fs from 'node:fs'
@@ -576,6 +577,71 @@ test 'shared machine keeps paths disjoint and rejects malformed names before SSH
 
 # Exercise generic presets through the actual manifest parser and guided
 # control flow. The transport records shell syntax and separates SSH stdin.
+# Read the same three blocks the operator copies. A preview succeeds with
+# no private file. Deployment checks the ignored values separately. Use a
+# disposable repository so Git can demonstrate what a forced add changes.
+test 'README catalog keeps the recipe public and the runtime values private', (t) ->
+  {readManifest} = require '../dist/engine/manifest'
+  {recognize} = require '../dist/cli/recipes'
+  {readSecrets} = require '../dist/cli/runtime-settings'
+  root = fs.mkdtempSync join(tmpdir(),'earvin-catalog-')
+  t.after -> fs.rmSync root,recursive:yes,force:yes
+  readme = fs.readFileSync join(__dirname,'../README.md'),'utf8'
+  chapter = readme.split('### Keep credentials off GitHub\n')[1].split('\n### ')[0]
+  blocks = Array.from chapter.matchAll(/^```(?:gitignore|mamba)\n([\s\S]*?)^```/gm)
+  assert.equal blocks.length,3
+  [rules,recipe,privateText] = blocks.map (block) -> block[1]
+  assert.equal rules,fs.readFileSync(join(__dirname,'../packages/cli/gitignore.txt'),'utf8')
+  env = {PATH:process.env.PATH,HOME:root,GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:'/dev/null'}
+  git = (args...) -> child.execFileSync 'git',args,{cwd:root,env,encoding:'utf8'}
+  git 'init','-qb','main'
+  fs.writeFileSync join(root,'.gitignore'),rules
+  manifest = join root,'earvin.mamba'
+  fs.writeFileSync manifest,recipe
+  git 'add','--','.gitignore','earvin.mamba'
+  assert.match git('check-ignore','-v','--','secrets.mamba'),/^\.gitignore:/
+  assert.equal git('ls-files','--','secrets.mamba'),''
+  assert.equal git('ls-files','--','earvin.mamba'),'earvin.mamba\n'
+
+  # Exercise the compiled CLI, including the failure text a novice sees.
+  preview = ->
+    child.spawnSync process.execPath,[join(__dirname,'../dist/cli/earvin.js'),'.','--preview'],{cwd:root,env,encoding:'utf8'}
+  result = preview()
+  assert.equal result.status,0,result.stderr
+  assert.match result.stdout,/catalog\.example\.com.*main[\s\S]*private[\s\S]*health \/healthz[\s\S]*Runtime settings · 2 declared/
+  {destination} = readManifest recipe,yes
+  {secrets} = recognize root,{},destination
+  assert.deepEqual secrets,['API_TOKEN','SUPPLIER_ID']
+  local = join root,'secrets.mamba'
+  fs.writeFileSync local,privateText,mode:384
+  values = readSecrets(root,secrets).toString()
+  assert.equal require('node:util').parseEnv(values).API_TOKEN,'replace-with-your-supplier-token'
+  git 'add','-f','--','secrets.mamba'
+  assert.throws (-> readSecrets(root,secrets)),/untracked/
+  git 'rm','--cached','--','secrets.mamba'
+  assert.equal readSecrets(root,secrets).toString(),values
+
+  # A new field or key/value object is invalid. A comment is still valid
+  # syntax, which is why the author must review the file before committing.
+  forEvery field in ["API_TOKEN: 'fixture-only-value'", "secrets: {API_TOKEN: 'fixture-only-value'}"]
+    fs.writeFileSync manifest,recipe.replace(/secrets: .*/,field)
+    rejected = preview()
+    assert.equal rejected.status,1
+    assert.match rejected.stderr,/earvin\.mamba/
+    assert.doesNotMatch rejected.stderr + rejected.stdout,/fixture-only-value/
+  fs.writeFileSync manifest,'# fixture-only-value\n' + recipe
+  assert.equal preview().status,0
+
+  # Even a clean checkout must stop before SSH when a forced add made
+  # the private file part of the commit. Use only the README placeholders.
+  fs.writeFileSync manifest,recipe
+  git 'add','-f','--','secrets.mamba'
+  git '-c','user.name=Fixture','-c','user.email=test@example.invalid','-c','core.hooksPath=/dev/null','commit','-qm','Disposable example'
+  blocked = child.spawnSync process.execPath,[join(__dirname,'../dist/cli/earvin.js'),'.'],{cwd:root,env,encoding:'utf8',timeout:5000}
+  assert.equal blocked.status,1
+  assert.match blocked.stderr,/Remove private or generated files/
+  assert.doesNotMatch blocked.stdout + blocked.stderr,/replace-with-your-supplier-token/
+
 test 'Node projects own their scripts, readiness and ignored runtime secrets', (t) ->
   {guide} = require '../dist/cli/guide'
   {readManifest} = require '../dist/engine/manifest'

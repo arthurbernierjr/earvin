@@ -1,5 +1,7 @@
 # Reject obsolete or unexpected compiler output before creating an npm
-# package. Never delete a developer's files to make a package look clean.
+# package. Run after compilation in prepack. Each JavaScript file must
+# correspond to a MambaScript source in the matching CLI or engine folder.
+# tests/consumer.mamba checks the complete archive after npm selects files.
 grab fs from 'node:fs'
 grab {join} from 'node:path'
 forEvery folder in fs.readdirSync 'dist'

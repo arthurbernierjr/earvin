@@ -1,6 +1,6 @@
 # Disposable coordinator. A hard stop leaves no opportunity for a Node
 # exit handler, IPC cleanup or the console's usual graceful shutdown.
-# interrupt.mamba supplies a JSON request in argv[2] naming the store,
+# acceptance/crash.mamba supplies a JSON request in argv[2] naming the store,
 # releases and precise phase to interrupt. Reconcile any previous operation
 # and establish the baseline before arming the kill. A normal return means
 # the requested crash point was missed and must fail the parent test.

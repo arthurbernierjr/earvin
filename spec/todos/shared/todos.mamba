@@ -13,27 +13,20 @@ struct TodoData
 titleLimit = 120
 filters = ['All', 'Active', 'Done']
 
-# Function · cleanTitle
-# Clean title.
-# In the body    value.trim()
-# Example    cleanTitle value
+# Keep spaces inside the title. Treat an unexpected type like a blank
+# input so validation can reject it without calling trim on it.
 cleanTitle = (value) :: String ->
   unless _.isString value
     return ''
   value.trim()
 
-# Function · validTitle
-# Validate the trimmed title before accepting it as task data.
-# In the body    title.length > 0 and title.length <= titleLimit
-# Example    validTitle value
+# Measure what will be saved. Whitespace alone counts as zero characters.
 validTitle = (value) :: Boolean ->
   title = cleanTitle value
   title.length > 0 and title.length <= titleLimit
 
-# Function · matchesFilter
-# Decide whether a task belongs in the selected view using its completion flag.
-# In the body    otherwise yes
-# Example    matchesFilter item, filter
+# Only Active and Done narrow the list. All uses the same fallback as
+# an unrecognized label.
 matchesFilter = (item :: TodoData, filter :: String) :: Boolean ->
   consider filter
     when 'Active' then not item.done

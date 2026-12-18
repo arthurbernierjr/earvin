@@ -1,5 +1,8 @@
 # Exercise the local reading copy in Chromium. Check the intrinsic image
 # dimensions, navigation width and playback controls with no HTTP server.
+# The media set must account for every saved capture, poster and movie.
+# Measure authored labels against the space scene.mamba reserves for them
+# so a copy edit cannot quietly push text past a card edge.
 grab {chromium} from 'playwright'
 grab fs from 'node:fs'
 grab {resolve,join} from 'node:path'

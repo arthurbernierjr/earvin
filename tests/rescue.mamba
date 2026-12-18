@@ -1,5 +1,7 @@
-# Use real shallow Git packs, an operator home, SQLite and a disposable
-# PostgreSQL cluster. Keep SSH simulated so no fixture can reconfigure a VM.
+# Drive the guided release and recovery menus with recorded SSH replies.
+# Check Node and static staging first, then use real Git packs, SQLite,
+# PostgreSQL and a local mongod to exercise backup and restore. Leave room
+# in TMPDIR for an 80 MiB upload and its encoded and extracted copies.
 grab fs from 'node:fs'
 grab {test} from 'node:test'
 grab {join} from 'node:path'

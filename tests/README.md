@@ -2,6 +2,10 @@
 
 Run these commands from the repository root with Node 24. Each npm test script below builds the CLI and engine first. The tests import those compiled modules from `dist/`. The [project guide](../README.md) covers installation and host prerequisites.
 
+## Check the first deployment instructions
+
+After the build, the [catalog exercise](../README.md#make-a-first-contribution) runs just the README case in [guide.mamba](guide.mamba). It reads the actual examples, uses disposable Git state and verifies how the runtime reader handles a forced add. This is a small place to start before setting up the full test stack.
+
 ## Choose a test
 
 | Command | What it exercises |

@@ -1,0 +1,15 @@
+# Earvin reads these on the operator's computer. Commit earvin.mamba.
+secrets.mamba
+.env*
+.npmrc
+*.key
+*.pem
+node_modules/
+production.env
+runtime.env
+.earvin/
+.earvin-local/
+*.earvin-key
+*.earvin-backup
+.earvin-recovery-*/
+earvin-verify-*/

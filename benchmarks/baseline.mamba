@@ -1,10 +1,9 @@
-# Direct cafe and local planning baselines. Fail on an incorrect response.
-# Each future comparison must use the same store, concurrency and request mix.
-# npm run bench times planning, packaging and the same menu and cart actions
-# across direct, relocated, supervised, paired and proxied workers. Confirm
-# the paid order after each transition. Separate switch and recovery trials
-# record how long the controller takes to stage, approve, restore and report.
-# The loopback agent repeats the switch through the paired remote client.
+# npm run bench measures planning, packaging and a fixed menu and cart
+# workload across separately seeded stores. Check the paid order after
+# each workload's restart or promotion. Only the first local switch
+# carries that workload. Later trials time staging, approval, rollback and
+# diagnostics without concurrent customers. The paired client repeats
+# the switch over a loopback connection.
 grab assert from 'node:assert/strict'
 grab {performance} from 'node:perf_hooks'
 grab {randomUUID} from 'node:crypto'

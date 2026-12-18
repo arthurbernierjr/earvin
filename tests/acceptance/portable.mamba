@@ -1,6 +1,8 @@
-# Run the six maintained deployment recipes with real local Git, npm,
-# PM2, Node and NGINX. Only the SSH boundary, root-owned paths, OS users
-# and systemd are replaced. No network dependencies or remote credentials.
+# Exercise six recipes with local Git, PM2, Node and NGINX. A local runner
+# stands in for SSH, Ubuntu setup, environment provisioning, users and
+# systemd. Plain Node and static builds run npm offline. Framework recipes
+# copy installed modules from spec/todos. Check deployment, monitoring,
+# restore, stage, promotion and rollback inside a disposable directory.
 # Run after npm run build with PM2 and ss on PATH and EARVIN_NGINX set.
 grab fs from 'node:fs'
 grab {join,dirname} from 'node:path'

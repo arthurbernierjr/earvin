@@ -4,8 +4,10 @@
 # tests, seeds and both PM2 slots without sudo. Keep routing files and the
 # active release marker outside both accounts' writable directories.
 #
-# Each returned command is one SSH operation under Bash with pipefail.
-# An update boots the other slot and probes it before changing NGINX.
+# guide.mamba joins release to either stage or publish in one SSH call.
+# Keep the fragments in one Bash process. The site lock and slot variables
+# must survive until the ticket is saved or NGINX switches. Node services
+# boot in the spare PM2 slot. Static files get a new directory.
 # This simple preset does not participate in the signed receiver journal.
 
 # Only the public deploy key crosses back to the terminal. Pin GitHub's

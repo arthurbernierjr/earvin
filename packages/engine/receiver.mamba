@@ -1,8 +1,9 @@
 # cli/server.mamba binds the returned HTTP server to a group-restricted
 # socket after traffic reconciliation. The HTTPS agent handles enrollment.
 # dispatch turns an authenticated operation path into a traffic session call.
-# Stage, approve and confirm first check free memory, both filesystems and
-# the configured listener. Stage passes uploaded bytes and the two release
+# Stage, approve and confirm check free memory and space in the store and
+# temp directory. Preflight tries binding the port when idle and checks
+# the serving generation when active. Stage passes bytes and both release
 # identities onward for verification. The client never chooses a local file.
 #
 # The application account owns its NGINX prefix, PostgreSQL bindings and

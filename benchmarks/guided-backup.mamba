@@ -1,5 +1,7 @@
 # Measure on-disk v2 framing separately from Git, SSH and database latency.
 # Use a regular, non-sparse file, GNU tar and an exact cmp after extraction.
+# This isolates the cost of protecting uploads on the workstation. Time a
+# real backup separately to include network transfer and database clients.
 grab fs from 'node:fs'
 grab {tmpdir} from 'node:os'
 grab {join} from 'node:path'

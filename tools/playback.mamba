@@ -1,5 +1,7 @@
 # The complete poster stays still until a reader opts in. Keep the native
-# player available when scripting is disabled or playback fails.
+# player available when scripting is disabled or playback fails. site.mamba
+# compiles this file for the offline handbook. Each figure owns its button,
+# with labels driven by actual video events so a failed play stays usable.
 prepare = (figure) ->
   clip = figure.querySelector 'video'
   button = figure.querySelector 'button'

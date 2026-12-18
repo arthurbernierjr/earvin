@@ -1,6 +1,7 @@
-# Serve a public, static site behind NGINX. PM2 sets the release
-# directory and private port. Read only regular web assets at startup.
-# Never publish dotfiles, directories, links, source maps or diagnostics.
+# Older static profiles use a PM2 listener on loopback behind NGINX.
+# Load permitted assets once at startup. /_wardell/ready reports missing
+# references in index.html without disclosing filenames. For a new site
+# follow staticFiles in portable.mamba. NGINX serves its directory directly.
 grab fs from 'node:fs'
 grab http from 'node:http'
 grab {join} from 'node:path'

@@ -5,8 +5,9 @@
 # decrypt returns slices only after authentication. backup.mamba still checks
 # the release signature. publish links a flushed file into an unused pathname.
 #
-# Earvin backup v1. The recovery key lives outside both the database
-# and the release. Authenticate every byte before parsing any payload.
+# Legacy guided backups reuse this envelope with a guided-v1 marker and
+# an empty dump field. The caller checks the recovered payload. For new
+# guided backups follow the streaming format in cli/streams.mamba.
 grab fs from 'node:fs'
 grab {dirname,join} from 'node:path'
 grab {createCipheriv,createDecipheriv,randomBytes} from 'node:crypto'

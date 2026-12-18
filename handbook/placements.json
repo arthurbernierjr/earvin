@@ -108,7 +108,7 @@
       [
         "1",
         "secrets",
-        "Run git check-ignore -v secrets.mamba. The line names the rule Git used. If nothing prints, check the ignore rule and make sure the file is untracked."
+        "Look for the project’s .gitignore and a matching rule. This capture uses /secrets.mamba on line one. Your line number may differ. The rule above also protects nested copies."
       ]
     ],
     "deploy-a-static-build": [
@@ -142,7 +142,7 @@
         "This older site publishes from the repository root. The private .test hostname only identifies the site on this server."
       ]
     ],
-    "add-guided-hosting-to-a-full-kofu-wardell-release-manifest": [
+    "add-guided-hosting-to-a-full-kofu-and-wardell-release-manifest": [
       [
         "1",
         "full",

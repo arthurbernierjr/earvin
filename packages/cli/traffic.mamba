@@ -4,9 +4,8 @@
 # to approve, whereas resume and rollback return a token for confirm.
 # A command failure includes the current recovery state in its JSON reply.
 # The outer cleanup handles signals, explicit stop and a closed input pipe.
-#
-# Local foreground console. One line is one decision. Keep an active cafe
-# running after an invalid command or a rejected build. EOF ends the session.
+# A rejected command leaves the session open so the operator can ask
+# for a report before deciding whether to retry.
 grab {createInterface} from 'node:readline'
 grab {traffic} from '../engine/traffic'
 

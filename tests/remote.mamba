@@ -1,9 +1,8 @@
-# Exercise both services as distinct processes on loopback. The VM
-# test additionally verifies systemd isolation and real disk exhaustion.
-# Pair an operator with a temporary TLS agent and forward requests through
-# the receiver's Unix socket. Vary capacity, port ownership and grants while
-# connections are open. The final deployment restarts each service to check
-# that approval, retained releases and revocation survive process changes.
+# Exercise a TLS agent and Unix socket receiver on loopback. Reuse live
+# connections while changing grants, port ownership and available space.
+# The final case starts separate processes. After a receiver restart,
+# history survives and resume needs confirmation. Restart the agent before
+# revoking the paired operator and checking that access is denied.
 grab {test} from 'node:test'
 grab assert from 'node:assert/strict'
 grab fs from 'node:fs'
